@@ -659,3 +659,46 @@ def test_boot_crash_fails_visibly_with_exact_error(_patch_boot):
     assert excinfo.value.code == 1
     assert state["errors"] and "app exploded" in state["errors"][0][1]
     assert state["opened"] == []
+
+
+def test_config_gui_none_hides_preconfig_splash(_patch_boot, monkeypatch):
+    """GAP-1 regression (2026-11-28): ``run_bridge.py`` raises the
+    splash before settings load, and its argv-only check cannot see
+    ``config.json`` ``gui_mode: "none"``. Such a run opens no
+    dashboard/tray/window at all, so ``main()`` must hide that
+    pre-config splash immediately — not leave it sitting at "Ready"
+    until the bounded watchdog while the bridge serves underneath
+    (the installed-exe run on the reporter's PC looked hung)."""
+    import nse_bridge.main as main_mod
+
+    state = _patch_boot
+    events: list[str] = []
+    monkeypatch.setattr(main_mod, "hide_splash", lambda: events.append("hide"))
+    monkeypatch.setattr(main_mod, "update_splash", lambda text: events.append("update"))
+    monkeypatch.setattr(
+        main_mod,
+        "load_settings",
+        lambda: SimpleNamespace(
+            host="127.0.0.1",
+            port=8788,
+            gui_mode="none",
+            diagnostic_mode=False,
+            log_level="INFO",
+            allow_non_loopback=False,
+            network_proxy="",
+            server_token="",
+            local_api_key="test-key",
+            resolved_log_dir="/tmp/b1-logs",
+        ),
+    )
+
+    main_mod.main(["--port", "8788"])
+
+    # The pre-config splash was hidden immediately — the first hide
+    # precedes any boot progress (the later hides are _run cleanup and
+    # main()'s finally, which are no-ops on an already-hidden splash).
+    assert events[0] == "hide"
+    # Headless by config: no dashboard/tray surfaces were opened.
+    assert state["opened"] == []
+    assert state["tray_stopped"] == []
+    assert state["errors"] == []

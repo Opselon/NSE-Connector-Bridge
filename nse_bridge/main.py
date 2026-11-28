@@ -363,6 +363,16 @@ def main(argv=None) -> None:
     gui_visible = settings.gui_mode != "none" and not args.console
     if gui_visible:
         show_splash(f"NSE MT5 Bridge v{BRIDGE_VERSION}")
+    else:
+        # The frozen entrypoint (run_bridge.py) raises the splash
+        # before settings load — it can only see argv, so a
+        # config.json ``gui_mode: "none"`` is invisible to it. This
+        # run will never open a dashboard/tray/window (headless by
+        # config), so hide the pre-config splash here instead of
+        # leaving it at "Ready" until the bounded watchdog or process
+        # exit (GAP-1, 2026-11-28: installed exe + config
+        # ``gui_mode: "none"`` looked hung while the bridge served).
+        hide_splash()
     try:
         _run(args, settings, gui_visible)
     finally:
