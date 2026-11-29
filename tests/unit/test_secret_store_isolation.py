@@ -35,16 +35,21 @@ pytestmark = pytest.mark.unit
 
 def test_default_service_name_is_production(monkeypatch):
     """Without the override the store uses the production service name
-    (real deployments keep their entries where they have always been)."""
+    (real deployments keep their entries where they have always
+    been). The store-construction assertion is keyring-gated: the
+    Linux CI runner has no keyring package at all (win32-only
+    dependency) and only the pure name resolution runs there."""
     monkeypatch.delenv(SECRETS_SERVICE_ENV, raising=False)
     assert secrets_service_name() == SERVICE_NAME
-    assert KeyringSecretStore().service_name == SERVICE_NAME
+    if _keyring_usable():
+        assert KeyringSecretStore().service_name == SERVICE_NAME
 
 
 def test_service_name_override_is_honoured(monkeypatch):
     monkeypatch.setenv(SECRETS_SERVICE_ENV, "NSEBridge-MyTest")
     assert secrets_service_name() == "NSEBridge-MyTest"
-    assert KeyringSecretStore().service_name == "NSEBridge-MyTest"
+    if _keyring_usable():
+        assert KeyringSecretStore().service_name == "NSEBridge-MyTest"
 
 
 def test_pytest_runs_with_isolated_service_name():
