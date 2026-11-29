@@ -131,8 +131,19 @@ def order_check_send(
     """
     ctx.driver.ensure_connected()
 
+    # last_error() is only meaningful on the thread that made the
+    # failing MT5 call — capture it inside the serialized worker job,
+    # immediately after the call. A None order_check result used to be
+    # stored as a bare "no result" (2026-11-28 pending LIMIT refusal)
+    # with no reason attached; the reason lives in last_error.
+    last_error: list[Any] = []
+
     def job(mt5: Any):
-        return mt5.order_check(request)
+        result = mt5.order_check(request)
+        if result is None:
+            err = mt5.last_error() if hasattr(mt5, "last_error") else None
+            last_error.append(list(err) if err else None)
+        return result
 
     raw = ctx.driver.run(
         job,
@@ -144,7 +155,12 @@ def order_check_send(
         raise BridgeError(
             ErrorCode.ORDER_CHECK_FAILED,
             f"order_check returned no result — refusing to send an unverified {op} request (fail closed).",
-            details={"op": op, "symbol": symbol},
+            details={
+                "op": op,
+                "symbol": symbol,
+                "last_error": last_error[0] if last_error else None,
+                "request": dict(sorted(request.items())),
+            },
         )
     retcode = int(_f(raw, "retcode", 0))
     if retcode != ORDER_CHECK_RETCODE_OK and not (no_changes_ok and retcode == TRADE_RETCODE_NO_CHANGES):

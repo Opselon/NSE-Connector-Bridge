@@ -433,6 +433,35 @@ def test_pending_dispatch_non_stop_limit_has_no_stoplimit(ctx):
     assert "stoplimit" not in req
 
 
+def test_pending_send_expiration_encoded_as_epoch_seconds(ctx):
+    """GAP-2 regression (2026-11-29): a pending send carrying
+    expiration_utc must reach MT5 with ORDER_TIME_SPECIFIED and the
+    expiry encoded as integer unix seconds. MetaTrader5 5.0.6231
+    rejects datetime objects for the expiration field — order_check
+    returned None (last_error (-2, 'Invalid "expiration" argument'))
+    and the 2026-11-28 pending LIMIT died as ORDER_CHECK_FAILED
+    instead of reaching order_send."""
+    trade_send_pending_order(
+        ctx,
+        PendingOrderRequest(
+            symbol="EURUSD",
+            order_type="BUY_LIMIT",
+            volume=0.01,
+            price=1.0850,
+            sl=1.0800,
+            tp=1.0950,
+            expiration_utc="2026-11-30T10:00:00Z",
+        ),
+    )
+    fake = ctx.driver._mt5
+    req = fake.sent_requests[0]
+    assert req["type_time"] == fake.ORDER_TIME_SPECIFIED
+    expected_epoch = int(datetime(2026, 11, 30, 10, 0, tzinfo=UTC).timestamp())
+    expected_epoch += ctx.settings.broker_utc_offset_minutes * 60
+    assert req["expiration"] == expected_epoch
+    assert not isinstance(req["expiration"], datetime)
+
+
 def test_pending_dispatch_stop_limit_without_stoplimit_is_validation_error(ctx):
     with pytest.raises(BridgeError) as excinfo:
         trade_send_pending_order(
@@ -751,7 +780,10 @@ def _pending_order_6001(**overrides):
 def test_modify_pending_price_and_expiration_reach_mt5(ctx):
     """P2-8 acceptance: a pending modify carrying price + expiration
     reaches MT5 as TRADE_ACTION_MODIFY with that price and
-    ORDER_TIME_SPECIFIED + the absolute expiry."""
+    ORDER_TIME_SPECIFIED + the absolute expiry — encoded as integer
+    unix seconds (GAP-2: MetaTrader5 5.0.6231 rejects datetime
+    objects for the expiration field with last_error (-2, 'Invalid
+    "expiration" argument'), verified live 2026-11-29)."""
     ctx.driver._mt5.orders[6001] = _pending_order_6001()
     out = trade_modify_pending_order(
         ctx,
@@ -765,7 +797,12 @@ def test_modify_pending_price_and_expiration_reach_mt5(ctx):
     assert req["price"] == 1.1015
     assert req["sl"] == 1.0995
     assert req["type_time"] == fake.ORDER_TIME_SPECIFIED
-    assert req["expiration"] == datetime(2026, 11, 20, 12, 0, tzinfo=UTC)
+    # broker_dt shifts the UTC instant by the configured broker offset;
+    # the request must carry that broker-wall-clock instant as epoch
+    # seconds — never a datetime object (instant client-side refusal).
+    expected_epoch = int(datetime(2026, 11, 20, 12, 0, tzinfo=UTC).timestamp())
+    expected_epoch += ctx.settings.broker_utc_offset_minutes * 60
+    assert req["expiration"] == expected_epoch
 
 
 def test_modify_pending_without_expiration_sends_no_expiry(ctx):

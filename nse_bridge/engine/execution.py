@@ -375,7 +375,17 @@ def trade_send_pending_order(ctx: BridgeContext, params: PendingOrderRequest) ->
         exp = broker_dt(params.expiration_utc, ctx.settings)
         if exp is not None:
             request["type_time"] = consts["order_time_specified"]
-            request["expiration"] = exp
+            # MetaTrader5 5.0.6231 rejects datetime objects for the
+            # expiration field: order_check/order_send return None with
+            # last_error (-2, 'Invalid "expiration" argument') — a
+            # client-side instant refusal (verified live 2026-11-29).
+            # That is what turned the 2026-11-28 pending LIMIT into
+            # ORDER_CHECK_FAILED instead of a real broker answer. The
+            # accepted encoding is integer unix seconds; broker_dt's
+            # wall clock (UTC tzinfo shifted by broker_utc_offset_
+            # minutes) timestamps to the epoch that renders as
+            # broker-server time.
+            request["expiration"] = int(exp.timestamp())
 
     # W2: official pre-send check with the exact request.
     check = order_check_send(ctx, request, "pending_order")

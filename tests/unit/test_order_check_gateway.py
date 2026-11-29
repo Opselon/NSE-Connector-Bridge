@@ -63,12 +63,22 @@ class _FakeMt5:
     ORDER_TIME_GTC = 0
     ORDER_TIME_SPECIFIED = 1
 
-    def __init__(self, *, positions=None, orders=None, check_retcode=0, check_none=False, send_behaviour=None):
+    def __init__(
+        self,
+        *,
+        positions=None,
+        orders=None,
+        check_retcode=0,
+        check_none=False,
+        send_behaviour=None,
+        last_error_value=(0, ""),
+    ):
         self.positions = {p.ticket: p for p in (positions or [])}
         self.orders = {o.ticket: o for o in (orders or [])}
         self.check_retcode = check_retcode
         self.check_none = check_none
         self.send_behaviour = send_behaviour
+        self.last_error_value = last_error_value
         self.check_requests: list[dict] = []
         self.sent_requests: list[dict] = []
         self.send_calls = 0
@@ -114,7 +124,7 @@ class _FakeMt5:
         return SimpleNamespace(trade_allowed=True)
 
     def last_error(self):
-        return (0, "")
+        return self.last_error_value
 
     def shutdown(self):
         pass
@@ -205,6 +215,27 @@ def test_check_none_fails_closed(tmp_path):
         close_position(ctx, 9000001)
     assert excinfo.value.code is ErrorCode.ORDER_CHECK_FAILED
     assert "unverified" in excinfo.value.message
+    assert fake.send_calls == 0
+
+
+def test_check_none_carries_last_error_and_request_echo(tmp_path):
+    """GAP-2 observability regression (2026-11-29): a None order_check
+    must surface mt5.last_error() and the exact request in the stored
+    error details — the 2026-11-28 pending LIMIT was stored as a bare
+    'no result' with no reason, which hid the real cause ('Invalid
+    "expiration" argument') for a day."""
+    fake = _FakeMt5(
+        positions=[_position()],
+        check_none=True,
+        last_error_value=(-2, 'Invalid "expiration" argument'),
+    )
+    ctx = _ctx(fake, tmp_path)
+    with pytest.raises(BridgeError) as excinfo:
+        close_position(ctx, 9000001)
+    details = excinfo.value.details
+    assert details["last_error"] == [-2, 'Invalid "expiration" argument']
+    assert details["request"]["action"] == fake.TRADE_ACTION_DEAL
+    assert details["request"]["position"] == 9000001
     assert fake.send_calls == 0
 
 
