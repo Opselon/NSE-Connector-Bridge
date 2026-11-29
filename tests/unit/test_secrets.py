@@ -29,6 +29,12 @@ pytestmark = pytest.mark.unit
 @pytest.fixture(autouse=True)
 def _no_bridge_env(monkeypatch):
     for key in list(os.environ):
+        # The test-isolation override MUST survive this deletion: without it
+        # the keyring backend resolves the PRODUCTION service name and any
+        # test secret-write would overwrite the real Windows Credential
+        # Manager entries (2026-11-29 incident).
+        if key == "NSE_BRIDGE_SECRETS_SERVICE":
+            continue
         if key.startswith("NSE_BRIDGE_"):
             monkeypatch.delenv(key, raising=False)
 
@@ -50,6 +56,24 @@ def _simulate_linux_secret_backend(monkeypatch):
     """
     monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr("nse_bridge.secrets._keyring_usable", lambda: False)
+    # The simulated linux platform leaks into pytest's own tmp_path
+    # machinery: _pytest.compat.get_user_id() branches on sys.platform
+    # and calls os.getuid(), which does not exist on Windows (latent
+    # crash — only fired when this file computed a fresh session
+    # basetemp; found 2026-11-29). Report "undetermined" instead —
+    # exactly what the real win32 branch returns — so the tmp factory's
+    # ownership check behaves as it does on native Windows.
+    try:
+        import _pytest.tmpdir as _pytest_tmpdir
+
+        # tmpdir binds the helper via "from .compat import get_user_id",
+        # so patch the CALL SITE's namespace, not the source module.
+        monkeypatch.setattr(_pytest_tmpdir, "get_user_id", lambda: None, raising=False)
+    except Exception as exc:  # noqa: BLE001 — pytest-internal seam may move
+        import sys as _sys
+
+        if "pytest" in _sys.modules:
+            print(f"[secret-isolation] compat seam unavailable: {exc}")
 
 
 def _settings(tmp_path, **overrides):
@@ -192,3 +216,37 @@ def test_initialize_secrets_end_to_end(tmp_path):
     assert settings.local_api_key  # auto-generated
     remaining = json.loads((tmp_path / "config.json").read_text(encoding="utf-8"))
     assert "server_token" not in remaining
+
+
+# ---------------------------------------------------------------------------
+# device-key format validation (GAP-2 fix, 2026-11-29): the Bridge used
+# to accept ANY non-empty string as server_token — one bad keystroke
+# stored invisibly (masked Settings display), went straight to
+# validate-key and terminal-failed the device. The Platform key format
+# is nsek_ + 44 lowercase hex (Platform management.rs new_key_material).
+# ---------------------------------------------------------------------------
+@pytest.mark.unit
+def test_valid_device_keys_pass():
+    from nse_bridge.secrets import is_valid_device_key
+
+    assert is_valid_device_key("nsek_" + ("0123456789abcdef" * 3)[:44])  # 44 hex
+    assert is_valid_device_key("nsek_" + "a" * 44)
+    assert is_valid_device_key("nsek_" + "0" * 44)
+
+
+@pytest.mark.unit
+def test_malformed_device_keys_fail():
+    from nse_bridge.secrets import is_valid_device_key
+
+    # The exact dummy a unit test once stored over the real key.
+    assert not is_valid_device_key("tok-put-settings-1234567890")
+    assert not is_valid_device_key("tok-SECRET")
+    assert not is_valid_device_key("nsek_" + "A" * 44)  # uppercase hex
+    assert not is_valid_device_key("nsek_" + "g" * 44)  # not hex
+    assert not is_valid_device_key("nsek_" + "a" * 43)  # 43 hex
+    assert not is_valid_device_key("nsek_" + "a" * 45)  # 45 hex
+    assert not is_valid_device_key("nsek_" + "a" * 44 + "x")  # trailing junk
+    assert not is_valid_device_key("nseK_" + "a" * 44)  # prefix case
+    assert not is_valid_device_key("bad-token")
+    assert not is_valid_device_key("")
+    assert not is_valid_device_key(None)

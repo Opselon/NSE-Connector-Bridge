@@ -14,12 +14,12 @@ Speaks the contract, not the Bridge's old invented protocol:
 
 Usage (standalone)::
 
-    python scripts/mock_server.py [--ws-port 9099] [--rest-port 9098] [--token test-token]
+    python scripts/mock_server.py [--ws-port 9099] [--rest-port 9098] [--token nsek_aaa…]
 
 Programmatic use (integration tests)::
 
     from mock_server import MockServer
-    server = MockServer(token="test-token")
+    server = MockServer(DEFAULT_TOKEN)
     server.start()
     # server.rest_base_url -> "http://127.0.0.1:<port>"
     # server.ws_url -> "ws://127.0.0.1:<port>/api/v1/connector/ws"
@@ -28,7 +28,12 @@ Programmatic use (integration tests)::
 
 Auth behaviour (for tests): token ``"bad-token"`` answers 401
 ``key_invalid`` on every REST call; ``"revoked-token"`` answers 401
-``key_revoked``. Any other token is accepted. A missing/invalid
+``key_revoked``. Any other token is accepted. Since the Bridge
+pre-checks key FORMAT locally (a malformed key never reaches the
+server), integration tests present well-formed keys: the default
+token and ``WRONG_FORMAT_VALID_KEY`` are both ``nsek_`` + 44 hex —
+the latter is accepted-format but unknown to the server, so the
+mock's token equality check answers 401 ``key_invalid`` for it. A missing/invalid
 Bearer on the WS upgrade closes the socket with 4401.
 """
 
@@ -46,7 +51,7 @@ from typing import Any
 
 import websockets
 
-DEFAULT_TOKEN = "test-token"
+DEFAULT_TOKEN = "nsek_" + "a" * 44  # well-formed device key (nsek_ + 44 lowercase hex)
 BATCH_KINDS = ("account", "positions", "history_orders", "history_positions")
 CHART_TIMEFRAMES = ("M1", "M5", "M15", "M30", "H1", "H4", "D1", "W1", "MN1")
 SERVER_USER_ID = "00000000-0000-0000-0000-000000000001"

@@ -36,7 +36,7 @@ def _settings(**overrides) -> BridgeSettings:
     base = {
         "server_base_url": "http://127.0.0.1:1",
         "environment": "test",
-        "server_token": "tok-SECRET",
+        "server_token": "nsek_" + "c" * 44,
         "device_id": "dev-1",
     }
     base.update(overrides)

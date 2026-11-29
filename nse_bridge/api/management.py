@@ -28,7 +28,7 @@ from ..config import (
 from ..engine.common import BridgeContext, datetime_now_iso
 from ..errors import BridgeError, ErrorCode
 from ..logging_setup import redact_text, sanitize_payload
-from ..secrets import get_secret_store
+from ..secrets import DEVICE_KEY_DESCRIPTION, get_secret_store, is_valid_device_key
 from ..server.errors import ServerError
 from ..updates import Updater
 
@@ -164,6 +164,23 @@ async def update_settings(request: Request, update: SettingsUpdate) -> dict[str,
     values: dict[str, Any] = update.model_dump(exclude_none=True)
     # Secrets go through the secret store, never persist_settings.
     secret_updates = {key: values.pop(key) for key in ("server_token", "local_api_key") if key in values}
+    if "server_token" in secret_updates:
+        # The Bridge used to accept ANY non-empty string as the device
+        # key: one bad keystroke stored invisibly (the Settings screen
+        # shows only a masked value), went straight to validate-key and
+        # terminal-failed the device (GAP: the 2026-11-29 key_invalid).
+        # Reject malformed keys here — nothing is stored, the error
+        # names the expected format so the Settings screen can show it.
+        # An empty string is still allowed: it clears the key.
+        new_token = secret_updates["server_token"]
+        if new_token and not is_valid_device_key(new_token):
+            raise BridgeError(
+                ErrorCode.VALIDATION,
+                f"server_token is not a valid device key — expected {DEVICE_KEY_DESCRIPTION}. "
+                "Nothing was stored; the previously stored key is unchanged.",
+                http_status=422,
+                details={"expected_format": DEVICE_KEY_DESCRIPTION, "provided_chars": len(new_token)},
+            )
     if secret_updates:
         store = get_secret_store(s.data_dir)
         for key, value in secret_updates.items():

@@ -13,8 +13,15 @@ import asyncio
 from datetime import datetime as _dt
 
 import pytest
+from mock_server import DEFAULT_TOKEN
 
 from nse_bridge.config import BridgeSettings
+
+# Well-formed but unknown to the server: REST auth answers 401
+# key_invalid for it (token != server token), exercising the real
+# server-refusal FAILED_AUTH path. A MALFORMED key would never get
+# this far — enrol_once refuses it locally before any contact.
+WRONG_FORMAT_VALID_KEY = "nsek_" + "b" * 44
 from nse_bridge.engine.common import BridgeContext
 from nse_bridge.mt5.driver import Mt5Driver
 from nse_bridge.realtime.bus import EventBus
@@ -30,7 +37,7 @@ def _settings(mock_server, **overrides):
     base = {
         "server_base_url": mock_server.rest_base_url,
         "environment": "test",
-        "server_token": "test-token",
+        "server_token": DEFAULT_TOKEN,
         "server_url": mock_server.ws_url,
         "device_id": "dev-1",
     }
@@ -71,7 +78,7 @@ async def test_enrolment_success_against_mock(mock_server):
 
 @pytest.mark.mock_integration
 async def test_bad_key_failed_auth_and_no_ws_connection(mock_server):
-    settings = _settings(mock_server, server_token="bad-token")
+    settings = _settings(mock_server, server_token=WRONG_FORMAT_VALID_KEY)
     ctx = _ctx(settings)
     rest = RestClient(settings, "dev-1")
     sync = SyncEngine(rest, ctx)

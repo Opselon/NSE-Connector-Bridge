@@ -24,6 +24,12 @@ pytestmark = pytest.mark.unit
 @pytest.fixture(autouse=True)
 def _no_bridge_env(monkeypatch):
     for key in list(os.environ):
+        # The test-isolation override MUST survive this deletion: without it
+        # the keyring backend resolves the PRODUCTION service name and any
+        # test secret-write would overwrite the real Windows Credential
+        # Manager entries (2026-11-29 incident).
+        if key == "NSE_BRIDGE_SECRETS_SERVICE":
+            continue
         if key.startswith("NSE_BRIDGE_"):
             monkeypatch.delenv(key, raising=False)
 
@@ -139,7 +145,9 @@ def test_health_default_is_light_no_ipc_probe(client, monkeypatch):
 def test_put_settings_routes_secrets_to_store_not_config_json(client, tmp_path):
     http, ctx = client
     key = ctx.settings.local_api_key
-    new_token = "tok-put-settings-1234567890"
+    # A WELL-FORMED key: malformed ones are refused with 422 before
+    # the store is ever touched (see the rejection test below).
+    new_token = "nsek_" + "1" * 44
     resp = http.put(
         "/api/v1/settings",
         json={"server_token": new_token},
@@ -232,3 +240,50 @@ def test_ws_ui_accepts_cookie_key(client):
     with http.websocket_connect("/ws/ui") as ws:
         first = ws.receive_json()
         assert first["type"] == "status"
+
+
+@pytest.mark.unit
+def test_put_settings_rejects_malformed_server_token(client):
+    """GAP-2: PUT /settings refuses a malformed device key with 422 —
+    nothing stored, runtime unchanged, GET reports unset. The old
+    behaviour stored any non-empty string invisibly (masked display)
+    and the next validate-key terminal-failed the device."""
+    http, ctx = client
+    key = ctx.settings.local_api_key
+    resp = http.put(
+        "/api/v1/settings",
+        json={"server_token": "tok-put-settings-1234567890"},
+        headers={"X-API-Key": key},
+    )
+    assert resp.status_code == 422
+    body = resp.json()
+    assert body["ok"] is False
+    assert "nsek_" in body["error"]["message"]
+    assert body["error"]["details"]["provided_chars"] == 27
+    from nse_bridge.secrets import get_secret_store
+
+    store = get_secret_store(ctx.settings.data_dir)
+    before = store.get_secret("server_token")
+    assert before != "tok-put-settings-1234567890"
+    assert store.get_secret("server_token") == before  # store untouched
+    assert not ctx.settings.server_token
+    resp = http.get("/api/v1/settings", headers={"X-API-Key": key})
+    assert resp.json()["data"]["server_token_set"] is False
+
+
+@pytest.mark.unit
+def test_put_settings_accepts_well_formed_device_key(client):
+    """A well-formed nsek_ key stores and enrols exactly as before."""
+    http, ctx = client
+    key = ctx.settings.local_api_key
+    good = "nsek_" + "1" * 44
+    resp = http.put("/api/v1/settings", json={"server_token": good}, headers={"X-API-Key": key})
+    assert resp.status_code == 200, resp.text
+    from nse_bridge.secrets import get_secret_store
+
+    assert get_secret_store(ctx.settings.data_dir).get_secret("server_token") == good
+    assert ctx.settings.server_token == good
+    resp = http.get("/api/v1/settings", headers={"X-API-Key": key})
+    data = resp.json()["data"]
+    assert data["server_token_set"] is True
+    assert data["server_token_masked"].endswith("1111")

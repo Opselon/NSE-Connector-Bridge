@@ -13,12 +13,12 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from mock_server import MockServer
+from mock_server import DEFAULT_TOKEN, MockServer
 
 
 @pytest.fixture()
 def mock_server():
-    server = MockServer(token="test-token")
+    server = MockServer(token=DEFAULT_TOKEN)
     server.start()
     yield server
     server.stop()

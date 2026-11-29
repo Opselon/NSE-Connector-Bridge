@@ -14,6 +14,7 @@ import json
 
 import pytest
 import websockets
+from mock_server import DEFAULT_TOKEN
 
 from nse_bridge.config import BridgeSettings
 from nse_bridge.engine.common import BridgeContext
@@ -32,7 +33,7 @@ def _settings(mock_server, **overrides):
     base = {
         "server_base_url": mock_server.rest_base_url,
         "environment": "test",
-        "server_token": "test-token",
+        "server_token": DEFAULT_TOKEN,
         "device_id": "dev-1",
     }
     base.update(overrides)
@@ -188,7 +189,7 @@ async def test_mock_chart_request_subscribe_round_trip(mock_server):
     async with websockets.connect(
         mock_server.ws_url,
         additional_headers={
-            "Authorization": "Bearer test-token",
+            "Authorization": f"Bearer {DEFAULT_TOKEN}",
             "X-NSE-Device-Id": "dev-1",
         },
     ) as ws:

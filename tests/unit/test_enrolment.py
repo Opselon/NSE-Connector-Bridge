@@ -20,6 +20,12 @@ from nse_bridge.server.enrolment import MAX_TRANSIENT_ATTEMPTS, EnrolmentManager
 from nse_bridge.server.errors import ServerErrorCode
 from nse_bridge.server.rest import RestClient
 
+# Well-formed device keys: the enrolment pre-check refuses malformed
+# tokens locally, so tests exercise the real state machine with
+# nsek_-format keys (GAP-2 fix, 2026-11-29).
+OLD_KEY = "nsek_" + "c" * 44
+NEW_KEY = "nsek_" + "d" * 44
+
 pytestmark = pytest.mark.unit
 
 
@@ -27,7 +33,7 @@ def _settings(**overrides) -> BridgeSettings:
     base = {
         "server_base_url": "http://127.0.0.1:1",
         "environment": "test",
-        "server_token": "tok-SECRET",
+        "server_token": OLD_KEY,
         "device_id": "dev-1",
     }
     base.update(overrides)
@@ -313,7 +319,7 @@ async def test_reset_for_new_key_clears_failed_auth_and_reenrols():
         calls.append(request.url.path)
         if request.url.path.endswith("validate-key"):
             # First key is bad; the rotated key is good.
-            if rest.api_key == "tok-SECRET":
+            if rest.api_key == OLD_KEY:
                 return httpx.Response(401, json={"error": {"code": "key_invalid", "message": "bad key"}})
             return _ok_validate(request)
         return _ok_register(request)
@@ -322,9 +328,9 @@ async def test_reset_for_new_key_clears_failed_auth_and_reenrols():
     assert await manager.enrol_once() is False
     assert manager.state == "failed_auth"
     # Rotate the key (as PUT /settings does) and reset the manager.
-    manager._ctx.settings.server_token = "tok-NEW"
+    manager._ctx.settings.server_token = NEW_KEY
     manager.reset_for_new_key()
-    assert rest.api_key == "tok-NEW"  # the client picks up the rotated key
+    assert rest.api_key == NEW_KEY  # the client picks up the rotated key
     assert manager._ctx.validate_key_result is None
     assert await manager.enrol_once() is True
     assert manager.state == "registered"
@@ -595,3 +601,80 @@ async def test_channel_stays_down_on_failed_auth(monkeypatch):
         assert "key_invalid" in (ctx.server_channel_state.get("last_error") or "")
     finally:
         await channel.stop()
+
+
+async def _wait_until(predicate, *, what: str, timeout_s: float = 5.0) -> None:
+    import time as _time
+
+    deadline = _time.monotonic() + timeout_s
+    while _time.monotonic() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+@pytest.mark.unit
+async def test_malformed_stored_key_refused_locally_without_server_contact():
+    """GAP-2: a malformed stored token must NEVER reach validate-key —
+    the old path terminal-failed the device (FAILED_AUTH) for a string
+    that was never a device key. Now: zero server contact, zero
+    attempts, state stays NOT_CONFIGURED (un-attempted, recoverable by
+    entering a valid key)."""
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return _ok_validate(request)
+
+    manager, rest, _sleeps, _ctx = _manager(handler, server_token="tok-put-settings-1234567890")
+    assert await manager.enrol_once() is False
+    assert calls == []  # no server contact at all
+    assert manager.state == "not_configured"
+    assert manager._status.attempts == 0
+    await rest.close()
+
+
+@pytest.mark.unit
+async def test_reset_for_new_key_relaunches_supervisor_after_failed_auth():
+    """GAP-3: run() returns on FAILED_AUTH (terminal for the OLD key).
+    Entering a new key in Settings must RELAUNCH the supervisor loop so
+    the new key enrolls without a bridge restart (2026-11-29: a valid
+    key sat in NOT_CONFIGURED with attempts == 0 until a manual
+    restart; the sync path masked the outage by reusing the rotated
+    in-memory key)."""
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.url.path.endswith("validate-key"):
+            if rest.api_key == OLD_KEY:
+                return httpx.Response(401, json={"error": {"code": "key_invalid", "message": "bad key"}})
+            return _ok_validate(request)
+        return _ok_register(request)
+
+    manager, rest, _sleeps, _ctx = _manager(handler)
+    manager._not_configured_poll_s = 0.05
+    stop = asyncio.Event()
+    supervisor = asyncio.create_task(manager.run(stop))
+    try:
+        await _wait_until(lambda: manager.state == "failed_auth", what="FAILED_AUTH")
+        await asyncio.wait_for(asyncio.shield(supervisor), timeout=2.0)
+        assert supervisor.done()  # run() returned — terminal for the old key
+        assert calls.count("/api/v1/connector/validate-key") == 1
+
+        # The user enters the fresh key via Settings (PUT /settings
+        # already updated settings + the REST client) — reset fires.
+        manager._ctx.settings.server_token = NEW_KEY
+        manager.reset_for_new_key()
+        relaunched = manager._supervisor_task
+        assert relaunched is not None and not relaunched.done()
+        await _wait_until(lambda: manager.state == "registered", what="REGISTERED after relaunch")
+        assert calls.count("/api/v1/connector/validate-key") == 2  # old + new key
+    finally:
+        stop.set()
+        task = manager._supervisor_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await rest.close()
