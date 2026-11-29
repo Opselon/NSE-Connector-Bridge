@@ -16,6 +16,7 @@ import json
 
 import pytest
 from fastapi.testclient import TestClient
+from mock_server import DEFAULT_TOKEN
 
 from nse_bridge.api.app import create_app
 from nse_bridge.config import BridgeSettings
@@ -36,7 +37,7 @@ def _settings(mock_server, tmp_path, **overrides):
     base = {
         "server_base_url": mock_server.rest_base_url,
         "environment": "test",
-        "server_token": "test-token",
+        "server_token": DEFAULT_TOKEN,
         "device_id": "dev-1",
         "data_dir": tmp_path,
         "log_dir": str(tmp_path / "logs"),

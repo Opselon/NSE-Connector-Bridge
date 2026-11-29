@@ -2,16 +2,48 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 import pytest
 from starlette.testclient import TestClient
+
+# MUST run before any nse_bridge import below. On Windows the keyring
+# backend is GLOBAL: get_secret_store()'s data_dir only isolates the
+# file fallbacks, so a test writing a secret without this override
+# would overwrite the PRODUCTION Credential Manager entries (service
+# "NSEBridge"). Incident 2026-11-29: test_local_api_auth's
+# PUT /settings stored a dummy server_token over the real device key,
+# which terminal-failed enrolment on the machine's next boot.
+os.environ.setdefault("NSE_BRIDGE_SECRETS_SERVICE", "NSEBridge-Test")
 
 from nse_bridge.api.app import create_app
 from nse_bridge.config import BridgeSettings
 from nse_bridge.engine.common import BridgeContext
 from nse_bridge.logging_setup import setup_logging
 from nse_bridge.mt5.driver import Mt5Driver
+
+
+@pytest.fixture(autouse=True)
+def _secret_store_isolation_guard():
+    """Fail loudly instead of running when a test could reach the
+    production secret service. The loud guard is the second belt: even
+    if a future change removes the setdefault above (or a rogue env
+    overrides it back to the production name), the suite on Windows
+    refuses to execute rather than silently touching the real
+    Credential Manager."""
+    resolved = os.environ.get("NSE_BRIDGE_SECRETS_SERVICE", "").strip()
+    if sys.platform == "win32" and resolved.lower() in ("", "nsebridge"):
+        pytest.fail(
+            "Secret-store isolation guard: NSE_BRIDGE_SECRETS_SERVICE is "
+            f"{resolved!r} on win32 — a test could overwrite the real Windows "
+            "Credential Manager entries (service 'NSEBridge'). tests/conftest.py "
+            "must set an isolated service name (NSEBridge-Test) before any "
+            "nse_bridge import.",
+            pytrace=False,
+        )
+    yield
 
 
 @pytest.fixture(scope="session")

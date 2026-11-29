@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import re
 import secrets as _secrets
 import sys
 from datetime import UTC, datetime
@@ -39,6 +41,50 @@ SERVICE_NAME = "NSEBridge"
 
 #: Secret names managed by this module.
 SECRET_KEYS = ("server_token", "local_api_key", "device_credential")
+
+#: Env override for the credential-store service name. Tests MUST run
+#: with an isolated name (tests/conftest.py sets ``NSEBridge-Test``):
+#: on Windows the keyring backend is GLOBAL — ``get_secret_store``'s
+#: ``data_dir`` only isolates the file fallbacks, so without this
+#: override any test writing a secret would overwrite the production
+#: Credential Manager entries (the 2026-11-29 incident: a unit test's
+#: PUT /settings stored a dummy ``server_token`` over the real device
+#: key, which terminal-failed enrolment on the next boot).
+SECRETS_SERVICE_ENV = "NSE_BRIDGE_SECRETS_SERVICE"
+
+#: A Platform device key is ``nsek_`` + 44 lowercase hex characters
+#: (49 chars total — Platform ``management.rs new_key_material``).
+DEVICE_KEY_PATTERN = re.compile(r"^nsek_[0-9a-f]{44}$")
+
+#: Human-readable rule for error messages / Settings surfaces.
+DEVICE_KEY_DESCRIPTION = "nsek_ + 44 lowercase hex characters (49 chars total)"
+
+
+def secrets_service_name() -> str:
+    """Credential-store service name for THIS process.
+
+    ``NSE_BRIDGE_SECRETS_SERVICE`` overrides the production name; read
+    per call so a test process that sets it before its first store use
+    is isolated regardless of import order.
+    """
+    override = os.environ.get(SECRETS_SERVICE_ENV, "").strip()
+    return override or SERVICE_NAME
+
+
+def is_valid_device_key(value: str | None) -> bool:
+    """True when ``value`` is a well-formed Platform device key.
+
+    The Bridge historically accepted ANY non-empty string as the key
+    (is_configured = non-empty + server URL), so one bad keystroke
+    went straight to validate-key and terminal-failed the device while
+    the Settings screen showed only a masked value. Empty/None is NOT
+    an error here — it means "no key configured" and is handled by the
+    callers (NOT_CONFIGURED / is_configured).
+    """
+    if not value:
+        return False
+    return DEVICE_KEY_PATTERN.fullmatch(value) is not None
+
 
 #: Legacy plaintext keys that used to live in config.json. They are
 #: dropped (never re-stored) during migration — the MT5 password and
@@ -88,7 +134,7 @@ def _keyring_usable() -> bool:
     except ImportError:
         return False
     try:
-        keyring.get_password(f"{SERVICE_NAME}-probe", "probe")
+        keyring.get_password(f"{secrets_service_name()}-probe", "probe")
     except keyring.errors.KeyringError:
         return False
     except Exception:  # noqa: BLE001 — any backend failure means unusable
@@ -101,30 +147,36 @@ class KeyringSecretStore(SecretStore):
 
     On Windows this is Windows Credential Manager (DPAPI-backed);
     on Linux desktops it is Secret Service / KWallet when present.
+
+    The service name resolves through :func:`secrets_service_name` so
+    tests can isolate themselves away from the production entries —
+    the keyring namespace is GLOBAL on Windows and ``data_dir`` does
+    not scope it.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, service_name: str | None = None) -> None:
         try:
             import keyring
         except Exception as exc:  # pragma: no cover — import-time failure
             raise SecretStoreError(f"keyring is not available: {exc}") from exc
         self._keyring = keyring
+        self.service_name = service_name or secrets_service_name()
 
     def get_secret(self, name: str) -> str | None:
         try:
-            return self._keyring.get_password(SERVICE_NAME, name)
+            return self._keyring.get_password(self.service_name, name)
         except Exception as exc:
             raise SecretStoreError(f"keyring read failed for {name!r}: {exc}") from exc
 
     def set_secret(self, name: str, value: str) -> None:
         try:
-            self._keyring.set_password(SERVICE_NAME, name, value)
+            self._keyring.set_password(self.service_name, name, value)
         except Exception as exc:
             raise SecretStoreError(f"keyring write failed for {name!r}: {exc}") from exc
 
     def delete_secret(self, name: str) -> None:
         try:
-            self._keyring.delete_password(SERVICE_NAME, name)
+            self._keyring.delete_password(self.service_name, name)
         except Exception as exc:
             # Deleting a missing entry is not an error.
             if "not found" in str(exc).lower() or "passwordnotfounderror" in type(exc).__name__.lower():
@@ -455,6 +507,9 @@ def initialize_secrets(settings: BridgeSettings, *, strict: bool = False) -> lis
 
 
 __all__ = [
+    "DEVICE_KEY_DESCRIPTION",
+    "DEVICE_KEY_PATTERN",
+    "SECRETS_SERVICE_ENV",
     "SECRET_KEYS",
     "SERVICE_NAME",
     "DevFallbackSecretStore",
@@ -466,6 +521,8 @@ __all__ = [
     "generate_api_key",
     "get_secret_store",
     "initialize_secrets",
+    "is_valid_device_key",
     "load_secrets_into_settings",
     "migrate_plaintext_secrets",
+    "secrets_service_name",
 ]

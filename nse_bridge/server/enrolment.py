@@ -75,6 +75,7 @@ from typing import TYPE_CHECKING, Any
 
 from loguru import logger
 
+from ..secrets import is_valid_device_key
 from .errors import ServerError
 from .manifest import ManifestTracker, build_manifest
 
@@ -218,6 +219,19 @@ class EnrolmentManager:
         # Monotonic timestamp of the current VALIDATING entry (None
         # otherwise) — the supervisor's stale-VALIDATING watchdog.
         self._validating_since: float | None = None
+        # Supervisor loop handle: run() records both so
+        # reset_for_new_key can relaunch the loop after run() returned
+        # (it returns on FAILED_AUTH — terminal for the OLD key — which
+        # would otherwise leave a freshly entered key parked in
+        # NOT_CONFIGURED with nobody polling: the 2026-11-29 GAP-3).
+        self._stop_event: asyncio.Event | None = None
+        self._supervisor_task: asyncio.Task[None] | None = None
+        # Poll cadence while NOT_CONFIGURED (tests shrink it).
+        self._not_configured_poll_s = NOT_CONFIGURED_POLL_S
+        # Signature (len, 8-char prefix) of the last malformed stored
+        # key the pre-check refused — logs once per distinct value
+        # instead of on every NOT_CONFIGURED poll tick.
+        self._invalid_key_sig: tuple[int, str] | None = None
         # Set by request_revalidation(): the WS channel saw repeated
         # WS-auth failures (HTTP 401/403 on the handshake) while REST
         # validation still succeeds, which points at a stale device
@@ -461,6 +475,26 @@ class EnrolmentManager:
         if not self.is_configured:
             self._set_state(EnrolmentState.NOT_CONFIGURED)
             return False
+        stored_token = self._ctx.settings.server_token or ""
+        if stored_token and not is_valid_device_key(stored_token):
+            # A malformed stored key must never reach the server: the
+            # auth gate would answer key_invalid and TERMINAL-fail the
+            # device for a string that was never a device key. Refuse
+            # locally, log once per distinct value, keep the machine
+            # in NOT_CONFIGURED (un-attempted) so entering a valid key
+            # in Settings recovers without any state surgery.
+            sig = (len(stored_token), stored_token[:8])
+            if sig != self._invalid_key_sig:
+                self._invalid_key_sig = sig
+                logger.error(
+                    "[ENROL] stored server_token is not a valid device key "
+                    "(expected nsek_ + 44 lowercase hex, got {} chars) — refusing "
+                    "validate-key: no server contact, state stays NOT_CONFIGURED; "
+                    "enter a valid key in Bridge Settings",
+                    len(stored_token),
+                )
+            self._set_state(EnrolmentState.NOT_CONFIGURED)
+            return False
         self._status.attempts += 1
         self._status.last_attempt_at = datetime.now(UTC).isoformat()
         self._set_state(EnrolmentState.VALIDATING)
@@ -610,7 +644,13 @@ class EnrolmentManager:
 
         Picks up the rotated key on the REST client (the client was
         built with the old key) and clears the stored validate-key
-        snapshot, which belongs to the old key.
+        snapshot, which belongs to the old key. Then relaunches the
+        supervisor loop: ``run()`` returned when the OLD key terminal-
+        failed (FAILED_AUTH exits the loop), so without a relaunch the
+        freshly entered key sat in NOT_CONFIGURED with ``attempts == 0``
+        until a full bridge restart (the 2026-11-29 GAP-3 — the
+        "re-enrolling from scratch" log line used to promise an attempt
+        that never came).
         """
         if hasattr(self._rest, "api_key"):
             self._rest.api_key = self._ctx.settings.server_token
@@ -620,6 +660,28 @@ class EnrolmentManager:
         self._ctx.validate_key_result = None
         self._set_state(EnrolmentState.NOT_CONFIGURED)
         logger.info("[ENROL] new API key configured — re-enrolling from scratch")
+        self._ensure_supervisor_running()
+
+    def _ensure_supervisor_running(self) -> None:
+        """Relaunch the supervisor loop when it has exited.
+
+        Idempotent: a live loop keeps running (the NOT_CONFIGURED state
+        transition above already wakes it via the state waiters). Only
+        a finished task — run() returned on FAILED_AUTH for the old key
+        — is replaced. No-op outside a running event loop (sync test
+        construction) and when ``run()`` was never started (no stop
+        event recorded): the app-level lifespan owns the first start.
+        """
+        if self._stop_event is None or self._supervisor_task is None:
+            return
+        if not self._supervisor_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover — sync construction context
+            return
+        self._supervisor_task = loop.create_task(self.run(self._stop_event))
+        logger.info("[ENROL] supervisor loop relaunched for the new key")
 
     # ------------------------------------------------------------------
     def _register_state_waiter(self) -> asyncio.Event:
@@ -699,13 +761,16 @@ class EnrolmentManager:
         - FAILED_TRANSIENT → back off (§5.4 schedule), then retry.
         - FAILED → wait the slow schedule (FAILED_SLOW_RETRY_S),
           reset the transient counter, then retry.
-        - FAILED_AUTH → return (terminal for this key).
+        - FAILED_AUTH → return (terminal for this key). The task ends;
+          ``reset_for_new_key`` relaunches it for the next key.
         """
+        self._stop_event = stop
+        self._supervisor_task = asyncio.current_task()
         while not stop.is_set():
             if not self.is_configured:
                 self._set_state(EnrolmentState.NOT_CONFIGURED)
                 self._transient_failures = 0
-                await self._wait_or_stop(stop, NOT_CONFIGURED_POLL_S)
+                await self._wait_or_stop(stop, self._not_configured_poll_s)
                 continue
             state = self._status.state
             if state == EnrolmentState.REGISTERED:

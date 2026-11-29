@@ -62,6 +62,12 @@ OLD_BYTES = b"old-bytes"
 @pytest.fixture(autouse=True)
 def _no_bridge_env(monkeypatch):
     for key in list(os.environ):
+        # The test-isolation override MUST survive this deletion: without it
+        # the keyring backend resolves the PRODUCTION service name and any
+        # test secret-write would overwrite the real Windows Credential
+        # Manager entries (2026-11-29 incident).
+        if key == "NSE_BRIDGE_SECRETS_SERVICE":
+            continue
         if key.startswith("NSE_BRIDGE_"):
             monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv("NSE_MT5_TERMINAL_PATH", raising=False)

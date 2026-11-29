@@ -39,6 +39,12 @@ def test_main_refuses_non_loopback_host(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
     for key in list(os.environ):
+        # The test-isolation override MUST survive this deletion: without it
+        # the keyring backend resolves the PRODUCTION service name and any
+        # test secret-write would overwrite the real Windows Credential
+        # Manager entries (2026-11-29 incident).
+        if key == "NSE_BRIDGE_SECRETS_SERVICE":
+            continue
         if key.startswith("NSE_BRIDGE_"):
             monkeypatch.delenv(key, raising=False)
     from nse_bridge.main import main
