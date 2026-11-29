@@ -451,8 +451,8 @@ def test_queue_eviction_log_names_the_evicted_item():
 def test_manifest_only_truthful_fields():
     manifest = build_manifest("dev-1")
     assert manifest["device_id"] == "dev-1"
-    assert manifest["action_count"] == 91  # full local registry stays intact
-    assert len(manifest["actions"]) == 91
+    assert manifest["action_count"] == 93  # full local registry stays intact
+    assert len(manifest["actions"]) == 93
     assert manifest["manifest_hash"] == manifest_hash()
     assert len(manifest["manifest_hash"]) == 16
     # Omissions (documented in nse_bridge/server/manifest.py): no

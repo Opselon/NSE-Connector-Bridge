@@ -287,7 +287,22 @@ SERVER_ALLOWLIST = frozenset({"close_position", "modify_sl_tp", "modify_pending"
 #: dormant, so no move executes until the Platform sends a
 #: ``policy.envelope``.)
 SERVER_ALLOWLIST_V2 = frozenset(
-    {"close_position", "partial_close", "modify_sl_tp", "modify_pending", "open_order", "cancel_order"}
+    {
+        "close_position",
+        "partial_close",
+        "modify_sl_tp",
+        "modify_pending",
+        "open_order",
+        "cancel_order",
+        # §14.2 direct policy commands: install ticket-scoped rules in
+        # the local policy service (the executor performs the moves;
+        # every executed move lands in the policy-move ledger). The
+        # server's manifest gate matches the SOURCE_TOOL action names
+        # (trade_trailing_stop / trade_break_even) against the stored
+        # device manifest before enqueue.
+        "trailing_stop",
+        "break_even",
+    }
 )
 
 #: §14.1 — operations that exist ONLY in v2 (refused under v1).
@@ -393,6 +408,12 @@ SOURCE_TOOL = {
     "modify_pending": "trade_modify_sl_tp",
     "cancel_order": "trade_cancel_pending_order",
     "open_order": "trade_send_market_order",  # pending opens report trade_send_pending_order
+    # §14.2 direct policy commands: the source_tool names the server's
+    # manifest gate matches (connector_manifests must contain these
+    # action strings for the enqueue to pass — the registry entries in
+    # engine/risk.py advertise them).
+    "trailing_stop": "trade_trailing_stop",
+    "break_even": "trade_break_even",
 }
 
 
@@ -480,6 +501,14 @@ class CommandEnvelope:
     #: the primitive only sets one when this field is present.
     expiration_utc: str | None = None
     stoplimit: float | None = None  # stop_limit entries only
+    #: §14.2 direct policy commands (trailing_stop / break_even only):
+    #: PRICE-unit parameters converted to points by the policy service
+    #: at install time (the symbol's point size lives in MT5, not on
+    #: the wire). ``trailing_distance`` must be positive for
+    #: trailing_stop; ``break_even_offset`` >= 0 for break_even
+    #: (0 = move SL exactly to entry). Validated at dispatch.
+    trailing_distance: float | None = None
+    break_even_offset: float | None = None
     #: P3 v2 envelope fields (§14.1–§14.2). ``protocol_version`` is
     #: "1" | "2" (absent/unknown → "1", fail-closed); ``priority``
     #: is 0–9 (clamped). The remaining fields are parsed for every
@@ -654,6 +683,18 @@ def parse_envelope(frame: Any) -> CommandEnvelope:
     if op_type == "modify_pending" and expiration_utc is not None and normalize_utc(expiration_utc, 0) is None:
         raise ValueError("command modify_pending expiration_utc is not RFC 3339")
 
+    # §14.2 direct policy commands: price-unit rule parameters. Parsed
+    # for every frame (like sl/tp); meaningful only for the ops that
+    # carry them. Range checks live at dispatch (they need the op
+    # type), here only parseability — a malformed number is a shape
+    # violation, never a silently dropped value.
+    trailing_distance = _num(operation.get("trailing_distance"))
+    if op_type == "trailing_stop" and (trailing_distance is None or trailing_distance <= 0):
+        raise ValueError("command trailing_stop requires a positive trailing_distance (price units)")
+    break_even_offset = _num(operation.get("break_even_offset"))
+    if op_type == "break_even" and break_even_offset is not None and break_even_offset < 0:
+        raise ValueError("command break_even_offset must be a non-negative number (price units)")
+
     return CommandEnvelope(
         command_id=str(frame["command_id"]),
         account_id=str(frame["account_id"]),
@@ -669,6 +710,8 @@ def parse_envelope(frame: Any) -> CommandEnvelope:
         price=price,
         expiration_utc=expiration_utc,
         stoplimit=_num(stoplimit_raw),
+        trailing_distance=trailing_distance,
+        break_even_offset=break_even_offset,
         protocol_version=protocol_version,
         priority=priority,
         expiry_secs=expiry_secs,
@@ -1725,6 +1768,34 @@ class CommandExecutor:
             # of which carry the mandatory pre-send ``order_check`` and
             # the W4 reconciliation semantics.
             return self._dispatch_open_order(envelope)
+        if envelope.operation_type in ("trailing_stop", "break_even"):
+            # §14.2 direct policy commands: install a ticket-scoped
+            # rule in the policy service (the SAME instance the 2 s
+            # poll executor consumes — the channel publishes it on
+            # the context at construction). The command path has
+            # already authorized the request; the install validates
+            # the MECHANICS (live position, symbol point size, sane
+            # distance/offset) and fails closed — a rejected install
+            # is a rejected command, never an ack promising a rule
+            # that will not run. The executor performs the moves on
+            # its poll; every executed move lands in the policy-move
+            # ledger (GET /api/v1/policy/moves).
+            policy = getattr(self.ctx, "policy_service", None)
+            if policy is None:
+                raise BridgeError(
+                    ErrorCode.VALIDATION,
+                    "policy service is not available — trailing/break-even rules cannot be installed "
+                    "(the server channel has not started).",
+                    http_status=422,
+                    details={"ticket": envelope.ticket_int, "operation_type": envelope.operation_type},
+                )
+            return policy.install_direct_rule(
+                envelope.ticket_int,
+                "trailing" if envelope.operation_type == "trailing_stop" else "breakeven",
+                rule_id=f"direct-{envelope.command_id}",
+                trailing_distance=envelope.trailing_distance,
+                break_even_offset=envelope.break_even_offset,
+            )
         raise BridgeError(ErrorCode.VALIDATION, f"unsupported operation {envelope.operation_type!r}")
 
     def _dispatch_open_order(self, envelope: CommandEnvelope) -> dict[str, Any]:

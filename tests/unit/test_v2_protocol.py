@@ -254,27 +254,24 @@ def test_v2_cancel_and_partial_close_allowed_under_v2_only():
     )
 
 
-def test_v2_trailing_and_breakeven_stay_refused():
-    """No verified command-path primitive exists for these ops in
-    this slice — they are refused, never guessed, even under v2."""
+def test_v2_trailing_and_breakeven_now_validate():
+    """The §14.2 direct policy commands have a verified command-path
+    primitive (they install ticket-scoped rules in the local policy
+    service — see test_direct_policy_commands.py), so v2 frames for
+    them VALIDATE instead of being refused. They stay refused under
+    v1 (V2_ONLY_OPERATIONS)."""
     v = _validator()
-    assert (
-        v.validate(
-            _frame(
-                protocol_version="2",
-                operation={"type": "trailing_stop", "ticket": "9000001", "trailing_distance": 0.001},
-            )
-        ).rejection
-        is RejectionReason.UNSUPPORTED_OPERATION
+    trailing = v.validate(
+        _frame(
+            protocol_version="2",
+            operation={"type": "trailing_stop", "ticket": "9000001", "trailing_distance": 0.001},
+        )
     )
-    assert (
-        v.validate(
-            _frame(
-                protocol_version="2", operation={"type": "break_even", "ticket": "9000001", "break_even_offset": 0.0}
-            )
-        ).rejection
-        is RejectionReason.UNSUPPORTED_OPERATION
+    assert trailing.rejection is None and trailing.ok
+    breakeven = v.validate(
+        _frame(protocol_version="2", operation={"type": "break_even", "ticket": "9000001", "break_even_offset": 0.0})
     )
+    assert breakeven.rejection is None and breakeven.ok
 
 
 def test_v1_ops_unchanged_under_v2():
