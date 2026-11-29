@@ -222,7 +222,7 @@ flag `enable_v2_open_order` (default `True`; opt-out via
 `NSE_BRIDGE_ENABLE_V2_OPEN_ORDER=0`) AND a negotiated v2 envelope.
 The flag alone never opens it, and negotiation alone never opens it
 either. Under a v1 envelope `open_order` stays `UnsupportedOperation`.
-The full 91-command registry stays available **locally**; only the
+The full 93-command registry stays available **locally**; only the
 server channel enforces this allowlist, at this boundary.
 
 #### 3.1a v2 `open_order` hooks — client-side, flag default ON, live via the command path (v1.4.0 B3)
