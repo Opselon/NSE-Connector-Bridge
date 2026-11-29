@@ -9,12 +9,12 @@ intelligence, orchestration, and decisions. This is infrastructure, not a
 trading product: there is no local AI, no autonomous trading, no backtest,
 and no indicator/risk engine in the client.
 
-- **Local capability:** 91 commands over a loopback REST API (see
+- **Local capability:** 93 commands over a loopback REST API (see
   [docs/COMMAND_REFERENCE.md](docs/COMMAND_REFERENCE.md)).
 - **Server channel:** exactly 3 operations in CONTRACT v1
   (`close_position`, `modify_sl_tp`, `modify_pending` — the last
   capability-gated) — see [docs/API_PROTOCOL.md](docs/API_PROTOCOL.md).
-  The full 91-command registry stays available **locally**; the server
+  The full 93-command registry stays available **locally**; the server
   channel enforces the 3-op allowlist at the boundary. Never the reverse.
 - **Packaged for six targets, built by CI** (v1.3.0): Windows x64 +
   ARM64, macOS x64 + arm64, Linux x64 + arm64 — see the release matrix
@@ -177,7 +177,7 @@ with guidance instead.
 
 ## Command surface
 
-Local capability (91 commands, `POST /api/v1/{name}`) vs server channel
+Local capability (93 commands, `POST /api/v1/{name}`) vs server channel
 (3 ops, CONTRACT v1 §6.1) — listed separately, never mixed, in
 [docs/COMMAND_REFERENCE.md](docs/COMMAND_REFERENCE.md). Every local
 response: `{"ok": true, "data": …}` or
@@ -231,7 +231,7 @@ for the honest verification status.
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | components, data flow, state machines |
 | [docs/API_PROTOCOL.md](docs/API_PROTOCOL.md) | REST + WS contract (§3/§5/§6/§17.1), frames, retry policy |
-| [docs/COMMAND_REFERENCE.md](docs/COMMAND_REFERENCE.md) | all 91 local commands + the 3 server ops, separately |
+| [docs/COMMAND_REFERENCE.md](docs/COMMAND_REFERENCE.md) | all 93 local commands + the 3 server ops, separately |
 | [docs/SECURITY.md](docs/SECURITY.md) | secret store, auth, redaction, threat model |
 | [docs/BUILD.md](docs/BUILD.md) | local build, PyInstaller spec, versioning |
 | [docs/RELEASE.md](docs/RELEASE.md) | release process, verification status, known gaps |

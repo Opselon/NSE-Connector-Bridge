@@ -5203,6 +5203,104 @@
           }
         }
       }
+    },
+    "/api/v1/trade_trailing_stop": {
+      "post": {
+        "tags": [
+          "risk"
+        ],
+        "summary": "[92] Trailing Stop (install rule)",
+        "description": "Install a ticket-scoped trailing-stop rule for the local policy executor: the stop trails price at the given distance (price units, converted to points) and only ever TIGHTENS. Every executed move lands in the policy-move ledger.",
+        "operationId": "trade_trailing_stop",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/TrailingStopRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_PolicyRuleInstalled_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/trade_break_even": {
+      "post": {
+        "tags": [
+          "risk"
+        ],
+        "summary": "[93] Break Even (install rule)",
+        "description": "Install a ticket-scoped break-even rule for the local policy executor: once the position is in profit, the stop moves to entry + offset (offset in price units; 0 = SL exactly to entry) and never widens. One-shot: the rule retires after its move executes. Every executed move lands in the policy-move ledger.",
+        "operationId": "trade_break_even",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/BreakEvenRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Envelope_PolicyRuleInstalled_"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -5314,6 +5412,27 @@
           "bars"
         ],
         "title": "BarsResponse"
+      },
+      "BreakEvenRequest": {
+        "properties": {
+          "ticket": {
+            "type": "integer",
+            "title": "Ticket",
+            "description": "Position ticket for the break-even move"
+          },
+          "break_even_offset": {
+            "type": "number",
+            "minimum": 0.0,
+            "title": "Break Even Offset",
+            "description": "SL offset from entry in PRICE units (0 = SL exactly to entry)",
+            "default": 0.0
+          }
+        },
+        "type": "object",
+        "required": [
+          "ticket"
+        ],
+        "title": "BreakEvenRequest"
       },
       "BridgeStatusResponse": {
         "properties": {
@@ -6963,6 +7082,27 @@
         },
         "type": "object",
         "title": "Envelope[PointResponse]"
+      },
+      "Envelope_PolicyRuleInstalled_": {
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "title": "Ok",
+            "default": true
+          },
+          "data": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyRuleInstalled"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object",
+        "title": "Envelope[PolicyRuleInstalled]"
       },
       "Envelope_PositionInfoResponse_": {
         "properties": {
@@ -8985,6 +9125,77 @@
           "point"
         ],
         "title": "PointResponse"
+      },
+      "PolicyRuleInstalled": {
+        "properties": {
+          "installed": {
+            "type": "boolean",
+            "title": "Installed"
+          },
+          "replaced": {
+            "type": "boolean",
+            "title": "Replaced"
+          },
+          "ticket": {
+            "type": "integer",
+            "title": "Ticket"
+          },
+          "kind": {
+            "type": "string",
+            "title": "Kind"
+          },
+          "rule_id": {
+            "type": "string",
+            "title": "Rule Id"
+          },
+          "symbol": {
+            "type": "string",
+            "title": "Symbol"
+          },
+          "point": {
+            "type": "number",
+            "title": "Point"
+          },
+          "params": {
+            "additionalProperties": true,
+            "type": "object",
+            "title": "Params"
+          },
+          "trailing_distance": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trailing Distance"
+          },
+          "break_even_offset": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Break Even Offset"
+          }
+        },
+        "type": "object",
+        "required": [
+          "installed",
+          "replaced",
+          "ticket",
+          "kind",
+          "rule_id",
+          "symbol",
+          "point",
+          "params"
+        ],
+        "title": "PolicyRuleInstalled"
       },
       "PositionInfoResponse": {
         "properties": {
@@ -11594,6 +11805,27 @@
           "account_login"
         ],
         "title": "TradingPermissionsResponse"
+      },
+      "TrailingStopRequest": {
+        "properties": {
+          "ticket": {
+            "type": "integer",
+            "title": "Ticket",
+            "description": "Position ticket to trail"
+          },
+          "trailing_distance": {
+            "type": "number",
+            "exclusiveMinimum": 0.0,
+            "title": "Trailing Distance",
+            "description": "Trail distance in PRICE units (converted to points with the symbol's point size)"
+          }
+        },
+        "type": "object",
+        "required": [
+          "ticket",
+          "trailing_distance"
+        ],
+        "title": "TrailingStopRequest"
       },
       "ValidateTradeRequest": {
         "properties": {

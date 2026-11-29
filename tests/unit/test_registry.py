@@ -18,20 +18,22 @@ from nse_bridge.engine.registry import CATEGORY_ORDER, REGISTRY, all_commands, f
 pytestmark = pytest.mark.unit
 
 
-def test_registry_has_exactly_91_commands():
-    assert len(all_commands()) == 91
-    assert len(REGISTRY) == 91
+def test_registry_has_exactly_93_commands():
+    """91 contract commands + trade_trailing_stop (92) +
+    trade_break_even (93) — the §14.2 direct policy commands."""
+    assert len(all_commands()) == 93
+    assert len(REGISTRY) == 93
 
 
-def test_command_numbers_are_unique_and_cover_1_to_91():
+def test_command_numbers_are_unique_and_cover_1_to_93():
     numbers = [c.number for c in all_commands()]
-    assert sorted(numbers) == list(range(1, 92))
-    assert len(set(numbers)) == 91
+    assert sorted(numbers) == list(range(1, 94))
+    assert len(set(numbers)) == 93
 
 
 def test_command_names_are_unique():
     names = [c.name for c in all_commands()]
-    assert len(set(names)) == 91
+    assert len(set(names)) == 93
     assert all(isinstance(n, str) and n for n in names)
 
 
@@ -57,12 +59,14 @@ def test_find_resolves_known_commands_and_returns_none_for_unknown():
 
 
 def test_risk_calculator_commands_present_locally():
-    # Commands 73-81 are the local risk calculators. They stay in the
-    # LOCAL registry (used for local validation); the server channel
-    # excludes them via the contract §6.1 allowlist instead.
+    # Commands 73-81 are the local risk calculators (plus the §14.2
+    # direct policy commands 92-93). They stay in the LOCAL registry
+    # (used for local validation); the server channel excludes the
+    # calculators via the contract §6.1 allowlist instead, while the
+    # policy commands are v2-dispatchable (SERVER_ALLOWLIST_V2).
     risk = [c for c in all_commands() if c.category == "risk"]
-    assert len(risk) == 9
-    assert sorted(c.number for c in risk) == list(range(73, 82))
+    assert len(risk) == 11
+    assert sorted(c.number for c in risk) == [73, 74, 75, 76, 77, 78, 79, 80, 81, 92, 93]
 
 
 def test_every_category_in_registry():

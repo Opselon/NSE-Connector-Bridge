@@ -280,6 +280,10 @@ class BridgeContext:
     #: executed/failed autonomous moves persist here and are served
     #: by GET /api/v1/policy/moves. None in bare/test contexts.
     policy_move_store: Any = None
+    #: Policy gate + move executor (§17.3), published by the server
+    #: channel at construction — the direct trade_trailing_stop /
+    #: trade_break_even v2 commands install rules through it.
+    policy_service: Any = None
     #: Canonical-ID resolver (spec §4 / gap C2), lazily built on the
     #: first canonical ``BASE/QUOTE`` order symbol — never built for
     #: exact broker names, so existing callers pay nothing for it.

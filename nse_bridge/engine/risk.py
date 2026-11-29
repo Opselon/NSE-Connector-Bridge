@@ -634,3 +634,99 @@ def validate_trade_request(ctx: BridgeContext, params: ValidateTradeRequest) -> 
         "permissions": permissions,
         "request_echo": params.model_dump(),
     }
+
+
+# ---------------------------------------------------------------------------
+# §14.2 direct policy commands: install ticket-scoped trailing /
+# break-even rules in the local policy service (server/policy.py).
+# The 2 s poll executor performs the moves (tighten-only mechanics);
+# every executed move lands in the policy-move ledger
+# (GET /api/v1/policy/moves). The command validates the MECHANICS and
+# fails closed — no ack without a rule that will actually run.
+# ---------------------------------------------------------------------------
+class TrailingStopRequest(BaseModel):
+    ticket: int = Field(..., description="Position ticket to trail")
+    trailing_distance: float = Field(
+        ..., gt=0.0, description="Trail distance in PRICE units (converted to points with the symbol's point size)"
+    )
+
+
+class BreakEvenRequest(BaseModel):
+    ticket: int = Field(..., description="Position ticket for the break-even move")
+    break_even_offset: float = Field(
+        0.0, ge=0.0, description="SL offset from entry in PRICE units (0 = SL exactly to entry)"
+    )
+
+
+class PolicyRuleInstalled(BaseModel):
+    installed: bool
+    replaced: bool
+    ticket: int
+    kind: str
+    rule_id: str
+    symbol: str
+    point: float
+    params: dict[str, Any]
+    trailing_distance: float | None = None
+    break_even_offset: float | None = None
+
+
+def _policy_service_or_fail(ctx: BridgeContext) -> Any:
+    """The policy service handle the channel publishes on the context.
+
+    Fail closed: without the handle (no server channel yet) there is
+    no executor to run the rule, so the command is refused instead of
+    acknowledged.
+    """
+    policy = getattr(ctx, "policy_service", None)
+    if policy is None:
+        raise BridgeError(
+            ErrorCode.VALIDATION,
+            "policy service is not available — trailing/break-even rules cannot be installed "
+            "(the server channel has not started).",
+            http_status=422,
+        )
+    return policy
+
+
+@command(
+    "trade_trailing_stop",
+    number=92,
+    category="risk",
+    title="Trailing Stop (install rule)",
+    description="Install a ticket-scoped trailing-stop rule for the local policy executor: the stop "
+    "trails price at the given distance (price units, converted to points) and only ever TIGHTENS. "
+    "Every executed move lands in the policy-move ledger.",
+    request_model=TrailingStopRequest,
+    response_model=PolicyRuleInstalled,
+)
+def trade_trailing_stop(ctx: BridgeContext, params: TrailingStopRequest) -> dict[str, Any]:
+    policy = _policy_service_or_fail(ctx)
+    return policy.install_direct_rule(
+        params.ticket,
+        "trailing",
+        rule_id=f"direct-trade_trailing_stop-{params.ticket}",
+        trailing_distance=params.trailing_distance,
+    )
+
+
+@command(
+    "trade_break_even",
+    number=93,
+    category="risk",
+    title="Break Even (install rule)",
+    description="Install a ticket-scoped break-even rule for the local policy executor: once the "
+    "position is in profit, the stop moves to entry + offset (offset in price units; 0 = SL exactly "
+    "to entry) and never widens. One-shot: the rule retires after its move executes. Every executed "
+    "move lands in the policy-move ledger.",
+    request_model=BreakEvenRequest,
+    response_model=PolicyRuleInstalled,
+)
+def trade_break_even(ctx: BridgeContext, params: BreakEvenRequest) -> dict[str, Any]:
+    policy = _policy_service_or_fail(ctx)
+    return policy.install_direct_rule(
+        params.ticket,
+        "breakeven",
+        rule_id=f"direct-trade_break_even-{params.ticket}",
+        break_even_offset=params.break_even_offset,
+    )

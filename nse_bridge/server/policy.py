@@ -93,7 +93,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 from pydantic import ValidationError as PydanticValidationError
 
-from ..errors import BridgeError
+from ..errors import BridgeError, ErrorCode
 from ..timeutil import normalize_utc
 from .uuid7 import new_uuid7_str
 
@@ -454,6 +454,13 @@ class PolicyMoveExecutor:
         #: Tickets with a move currently in flight — one move per
         #: ticket at a time (a second poll cycle must not double-move).
         self._in_flight: set[int] = set()
+        #: Ticket-scoped rules installed by AUTHORIZED direct v2
+        #: commands (trade_trailing_stop / trade_break_even, §14.2):
+        #: keyed (ticket, kind) — the authorization happened on the
+        #: command path, so these bypass the envelope gate (documented
+        #: in install_direct_rule) and are consumed by
+        #: :meth:`evaluate_positions` before envelope rules.
+        self._direct_rules: dict[tuple[int, str], dict[str, Any]] = {}
 
     @property
     def history(self) -> list[dict[str, Any]]:
@@ -461,6 +468,112 @@ class PolicyMoveExecutor:
 
     def ws_connected(self) -> bool:
         return bool(self.ctx.server_channel_state.get("connected"))
+
+    def install_direct_rule(
+        self,
+        ticket: int,
+        kind: str,
+        *,
+        rule_id: str,
+        trailing_distance: float | None = None,
+        break_even_offset: float | None = None,
+    ) -> dict[str, Any]:
+        """Validate + install a ticket-scoped rule from an AUTHORIZED
+        direct v2 command (``trade_trailing_stop`` / ``trade_break_even``).
+
+        The command path (§6.2 validator + v2 allowlist + risk gates)
+        has already authorized the REQUEST; this method validates the
+        MECHANICS and nothing else: the ticket must be a live
+        position, the symbol must expose a point size, and the
+        distance/offset must convert to sane point values. Fail
+        closed: every failed check raises BridgeError — the command is
+        rejected, never acknowledged with a rule that will not run.
+
+        Price-unit inputs are converted to the point-unit params the
+        mechanical math (:func:`_sl_target_for_move`) consumes.
+        Installing over an existing (ticket, kind) rule replaces it.
+        Returns the installed-rule description for the command result —
+        what the server-side verification reads.
+        """
+        if kind not in ("trailing", "breakeven"):
+            raise BridgeError(
+                ErrorCode.VALIDATION,
+                f"direct policy rules support kinds trailing|breakeven, got {kind!r}.",
+                http_status=422,
+                details={"ticket": int(ticket), "kind": kind},
+            )
+        from ..engine.common import require_symbol_info
+        from ..engine.trading import fetch_position
+
+        pos = fetch_position(self.ctx, int(ticket))
+        symbol = str(getattr(pos, "symbol", "") or "")
+        if not symbol:
+            raise BridgeError(
+                ErrorCode.VALIDATION,
+                f"position #{ticket} reports no symbol — rule cannot be installed.",
+                http_status=422,
+                details={"ticket": int(ticket)},
+            )
+        spec = require_symbol_info(self.ctx, symbol)
+        point = float(getattr(spec, "point", 0.0) or 0.0)
+        if point <= 0:
+            raise BridgeError(
+                ErrorCode.VALIDATION,
+                f"symbol {symbol} exposes no usable point size — rule cannot be installed.",
+                http_status=422,
+                details={"ticket": int(ticket), "symbol": symbol},
+            )
+        params: dict[str, Any] = {"kind": kind}
+        if kind == "trailing":
+            if trailing_distance is None or trailing_distance <= 0:
+                raise BridgeError(
+                    ErrorCode.VALIDATION,
+                    "trailing_stop requires a positive trailing_distance (price units).",
+                    http_status=422,
+                    details={"ticket": int(ticket), "trailing_distance": trailing_distance},
+                )
+            params["distance_points"] = trailing_distance / point
+        else:
+            if break_even_offset is None or break_even_offset < 0:
+                raise BridgeError(
+                    ErrorCode.VALIDATION,
+                    "break_even requires a non-negative break_even_offset (price units; 0 = SL to entry).",
+                    http_status=422,
+                    details={"ticket": int(ticket), "break_even_offset": break_even_offset},
+                )
+            params["offset_points"] = break_even_offset / point
+            # "As soon as in profit": the smallest mechanical profit
+            # gate the math supports — one point on the closing side.
+            params["trigger_points"] = 1.0
+        key = (int(ticket), kind)
+        replaced = key in self._direct_rules
+        self._direct_rules[key] = {
+            "rule_id": rule_id,
+            "kind": kind,
+            "ticket": int(ticket),
+            "symbol": symbol,
+            "params": params,
+            "installed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "source": "direct_command",
+        }
+        logger.info(
+            "[POLICY] direct rule installed ticket={} kind={} rule={} (source command path)",
+            int(ticket),
+            kind,
+            rule_id,
+        )
+        return {
+            "installed": True,
+            "replaced": replaced,
+            "ticket": int(ticket),
+            "kind": kind,
+            "rule_id": rule_id,
+            "symbol": symbol,
+            "point": point,
+            "params": dict(params),
+            "trailing_distance": trailing_distance,
+            "break_even_offset": break_even_offset,
+        }
 
     async def evaluate_positions(self, positions: list[Any]) -> list[PolicyMoveRecord]:
         """Evaluate every open position against the active envelope.
@@ -476,6 +589,35 @@ class PolicyMoveExecutor:
                 continue
             symbol = str(getattr(raw, "symbol", "") or "")
             if not symbol:
+                continue
+            # Direct rules (authorized v2 commands) run FIRST: explicit
+            # command intent outranks envelope automation for this
+            # poll, and one direct move per position per cycle keeps
+            # the in-flight discipline. A direct rule skips the
+            # envelope gate — its authorization happened on the
+            # command path (§6.2 + v2 allowlist + risk gates).
+            direct_moved = False
+            for rule_key, direct_rule in list(self._direct_rules.items()):
+                if rule_key[0] != ticket:
+                    continue
+                direct_record = await self._attempt_move(
+                    ticket,
+                    symbol,
+                    direct_rule["rule_id"],
+                    direct_rule["kind"],
+                    direct_rule["params"],
+                    pre_authorized=True,
+                )
+                if direct_record is not None and direct_record.status in ("executed", "failed"):
+                    records.append(direct_record)
+                    if direct_rule["kind"] == "breakeven" and direct_record.status == "executed":
+                        # One-shot: the break-even is done once the stop
+                        # sits at entry ± offset (further polls would
+                        # only produce no_tighter_stop noise).
+                        self._direct_rules.pop(rule_key)
+                    direct_moved = True
+                    break
+            if direct_moved:
                 continue
             # Rule selection: the envelope's rules are evaluated in
             # order — the FIRST rule whose mechanical conditions can
@@ -497,7 +639,14 @@ class PolicyMoveExecutor:
         return records
 
     async def _attempt_move(
-        self, ticket: int, symbol: str, rule_id: str, kind: str, params: dict[str, Any]
+        self,
+        ticket: int,
+        symbol: str,
+        rule_id: str,
+        kind: str,
+        params: dict[str, Any],
+        *,
+        pre_authorized: bool = False,
     ) -> PolicyMoveRecord | None:
         from starlette.concurrency import run_in_threadpool
 
@@ -511,22 +660,30 @@ class PolicyMoveExecutor:
             symbol=symbol,
             started_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
-        try:
-            envelope, _rule = self.gate.authorize(
-                rule_id=rule_id, kind=kind, symbol=symbol, ws_connected=self.ws_connected()
-            )
-        except PolicyDenied as denied:
-            # Traceability: a denial is recorded, never hidden — but a
-            # blanket denial (expired/ws_down) would spam once per
-            # position per poll; only record per-position denials for
-            # rule/symbol mismatches.
-            if denied.reason in ("unknown_rule", "rule_kind_mismatch", "symbol_not_allowed"):
-                record.status = "refused"
-                record.denial_reason = denied.reason
-                record.completed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-                self._history.append(record.to_dict())
-            return record
-        record.envelope_version = envelope.version
+        if pre_authorized:
+            # Direct-command rule: the authorization happened on the
+            # command path (§6.2 validator + v2 allowlist + risk
+            # gates) — no envelope gate applies. The move still runs
+            # under the same in-flight discipline and lands in the
+            # same ledger/telemetry (envelope_version 0 = no envelope).
+            pass
+        else:
+            try:
+                envelope, _rule = self.gate.authorize(
+                    rule_id=rule_id, kind=kind, symbol=symbol, ws_connected=self.ws_connected()
+                )
+            except PolicyDenied as denied:
+                # Traceability: a denial is recorded, never hidden — but a
+                # blanket denial (expired/ws_down) would spam once per
+                # position per poll; only record per-position denials for
+                # rule/symbol mismatches.
+                if denied.reason in ("unknown_rule", "rule_kind_mismatch", "symbol_not_allowed"):
+                    record.status = "refused"
+                    record.denial_reason = denied.reason
+                    record.completed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+                    self._history.append(record.to_dict())
+                return record
+            record.envelope_version = envelope.version
         self._in_flight.add(ticket)
         try:
             # P1-3: an authorized trailing/break-even move is a
@@ -694,6 +851,26 @@ class PolicyService:
             return {"accepted": False, "reason": denied.reason}
         logger.info("[POLICY] envelope v{} accepted (expires {})", envelope.version, envelope.expires_at)
         return {"accepted": True, "version": envelope.version, "expires_at": envelope.expires_at}
+
+    def install_direct_rule(
+        self,
+        ticket: int,
+        kind: str,
+        *,
+        rule_id: str,
+        trailing_distance: float | None = None,
+        break_even_offset: float | None = None,
+    ) -> dict[str, Any]:
+        """Install a ticket-scoped direct rule from an authorized v2
+        command — the executor owns the store and the mechanics check
+        (:meth:`PolicyMoveExecutor.install_direct_rule`)."""
+        return self.executor.install_direct_rule(
+            ticket,
+            kind,
+            rule_id=rule_id,
+            trailing_distance=trailing_distance,
+            break_even_offset=break_even_offset,
+        )
 
     async def poll_once(self, positions: list[Any]) -> list[PolicyMoveRecord]:
         """One evaluation cycle (called by the channel poll loop)."""

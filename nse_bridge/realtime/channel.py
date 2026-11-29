@@ -719,6 +719,12 @@ class ServerChannel:
                 telemetry=getattr(self.ctx, "telemetry", None),
                 move_store=getattr(self.ctx, "policy_move_store", None),
             )
+            # Publish the handle onto the context so the command path
+            # (direct trade_trailing_stop / trade_break_even v2
+            # commands, §14.2) can install ticket-scoped rules into
+            # the SAME service the poll executor consumes. The dispatch
+            # fails closed when the handle is absent (no channel yet).
+            self.ctx.policy_service = self._policy
 
     def start(self) -> None:
         """Start the supervised channel exactly once.
