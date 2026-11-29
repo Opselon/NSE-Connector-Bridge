@@ -553,7 +553,12 @@ def trade_modify_pending_order(
     }
     if expiration_dt is not None:
         request["type_time"] = consts["order_time_specified"]
-        request["expiration"] = expiration_dt
+        # Same encoding constraint as trade_send_pending_order: the
+        # MetaTrader5 python package rejects datetime objects for the
+        # expiration field (None result, last_error -2 'Invalid
+        # "expiration" argument', verified live 2026-11-29) — send
+        # integer unix seconds of the broker-shifted wall clock.
+        request["expiration"] = int(expiration_dt.timestamp())
     last_check: dict[str, Any] | None = None
     last_retcode: int | None = None
     for attempt in range(1, policy.max_attempts + 1):
