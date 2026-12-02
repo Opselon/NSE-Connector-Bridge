@@ -1313,7 +1313,7 @@ def test_close_position_closed_retcode_with_position_open_is_unverified(tmp_path
     assert 2001 in fake.positions
 
 
-def test_modify_sltp_retries_transient_then_succeeds(tmp_path):
+def test_modify_sl_tp_retries_transient_then_succeeds(tmp_path):
     policy, sleeps = _recording_policy()
     ctx, driver, fake = _position_ctx(tmp_path, send_retcodes=[10004, 10009])
     try:
@@ -1326,7 +1326,7 @@ def test_modify_sltp_retries_transient_then_succeeds(tmp_path):
     assert sleeps == [pytest.approx(0.10)]
 
 
-def test_modify_sltp_hard_reject_fails_fast_without_retry(tmp_path):
+def test_modify_sl_tp_hard_reject_fails_fast_without_retry(tmp_path):
     policy, sleeps = _recording_policy()
     ctx, driver, fake = _position_ctx(tmp_path, send_retcode=10006)  # REJECTED
     try:

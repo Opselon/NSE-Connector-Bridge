@@ -1,4 +1,4 @@
-"""Command registry: the 91 NSE MT5 Bridge commands.
+"""Command registry: the 93 NSE MT5 Bridge commands.
 
 Each command = CommandSpec(name, category, handler, request/response models,
 mutates flag). The FastAPI layer auto-generates one POST endpoint per command

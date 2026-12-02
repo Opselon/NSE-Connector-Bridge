@@ -253,7 +253,7 @@ Rule (D-4, enforced by test): `approved == false` requires
   "properties": {
     "ticket": { "type": "string" },
     "action": { "enum": ["hold", "breakeven", "partial_close", "trailing",
-                          "scale_in", "scale_out", "close", "modify_sltp"] },
+                          "scale_in", "scale_out", "close", "modify_sl_tp"] },
     "volume": { "type": ["string", "null"] },
     "sl": { "type": ["string", "null"] },
     "tp": { "type": ["string", "null"] },
@@ -474,7 +474,7 @@ phase flag — one code path, not two.
 | Action | Wire operation | Gated until | MT5 action (Bridge) |
 |---|---|---|---|
 | `open` | `{ "type": "open_order", "symbol", "side": "buy"\|"sell", "volume", "sl": <finite\|null>, "tp": <finite\|null>, "type": "market" }` | §17.5 close-out, Phase 2b (demo) | `order_send` (TRADE_ACTION_DEAL) after `order_check` |
-| `modify_sltp` / `breakeven` / `trailing` | `{ "type": "modify_sl_tp", "ticket": "<ticket>", "sl": <finite>, "tp": <finite\|null> }` | Sendable in v1 | `order_send` (TRADE_ACTION_SLTP) after `order_check` |
+| `modify_sl_tp` / `breakeven` / `trailing` | `{ "type": "modify_sl_tp", "ticket": "<ticket>", "sl": <finite>, "tp": <finite\|null> }` | Sendable in v1 | `order_send` (TRADE_ACTION_SLTP) after `order_check` |
 | `partial_close` (reduce-volume) | `{ "type": "close_position", "ticket": "<ticket>", "volume": "<lots>" }` | §17.5 close-out, Phase 2b (demo) — v2 wire shape; exact field name confirmed at close-out implementation | `trade_close_single_position` + `volume` (MQL5 `PositionClosePartial`; hedging-only; oversize volume closes in full) |
 | `close` | `{ "type": "close_position", "ticket": "<ticket>" }` | Sendable in v1 | `trade_close_single_position` (full) |
 | `modify_pending` (SL/TP) | Capability-gated (§17.4); SL/TP only. | Capability close-out (§17.4) | `trade_modify_sl_tp` (order ticket) |

@@ -28,7 +28,7 @@ from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from loguru import logger
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -119,18 +119,90 @@ def _error_response(err: BridgeError, request_id: str) -> JSONResponse:
     return JSONResponse(status_code=err.http_status, content=payload.model_dump())
 
 
+class SymbolRequest(BaseModel):
+    """Single-symbol request body shared by the get_symbol_* /
+    get_market_* commands whose handlers read ``params["symbol"]``."""
+
+    symbol: str = Field(..., min_length=1, description="Broker symbol, e.g. EURUSD or XAUUSD")
+
+
+class SpreadHistoryRequest(BaseModel):
+    """Request body for get_market_spread_history (handler reads
+    ``params["minutes"]`` / ``params["limit"]`` with the same
+    defaults). No upper bound is imposed: the handler clamps
+    ``minutes`` to 1440 and caps the series by ``limit`` itself.
+    Values below 1 are a 422 now instead of being clamped (minutes)
+    or crashing the handler (limit=0 divided by zero)."""
+
+    symbol: str = Field(..., min_length=1, description="Broker symbol, e.g. EURUSD or XAUUSD")
+    minutes: int = Field(60, ge=1, description="Lookback window in minutes (default 60)")
+    limit: int = Field(500, ge=1, description="Max spread points returned (default 500)")
+
+
+# Overlay request models for commands whose registry spec has
+# request_model=None but whose handlers DO read named fields from a
+# dict body — without these, /openapi.json renders their bodies as
+# ``additionalProperties: true`` and /docs shows no fields. The
+# registry specs live in nse_bridge/engine/*.py and are NOT edited
+# here; this overlay only affects the HTTP layer (see build_endpoint).
+# The 15 parameterized get_symbol_*/get_market_* commands are typed;
+# the remaining untyped endpoints take no parameters (their handlers
+# ignore the body), so they stay dict-typed.
+_DICT_HANDLER_REQUEST_MODELS: dict[str, type[BaseModel]] = {
+    name: SymbolRequest
+    for name in (
+        "get_symbol_info",
+        "get_symbol_price",
+        "get_symbol_tick_size",
+        "get_symbol_point",
+        "get_symbol_digits",
+        "get_symbol_spread",
+        "get_symbol_trading_sessions",
+        "get_symbol_trade_constraints",
+        "get_market_tick",
+        "get_market_bid",
+        "get_market_ask",
+        "get_market_last_price",
+        "get_market_depth",
+        "get_market_tick_volume",
+    )
+}
+_DICT_HANDLER_REQUEST_MODELS["get_market_spread_history"] = SpreadHistoryRequest
+
+
 def build_endpoint(spec: CommandSpec, ctx: BridgeContext):
-    """Create the async endpoint closure for one command."""
-    rm = spec.request_model
+    """Create the async endpoint closure for one command.
+
+    Commands whose registry spec already carries a ``request_model``
+    receive the validated model (their handlers read attributes).
+    Commands in :data:`_DICT_HANDLER_REQUEST_MODELS` have no registry
+    model — their handlers read a plain ``dict`` — so the HTTP layer
+    validates against the overlay model here and converts it back to
+    a ``dict`` before calling the handler. The registry spec itself
+    is never mutated, so the server-channel dispatch path (which
+    passes dicts) is untouched.
+    """
+    rm = _DICT_HANDLER_REQUEST_MODELS.get(spec.name) or spec.request_model
+    # True only for the overlay models above: the handler expects a
+    # dict, not the validated model instance.
+    _passes_dict = spec.name in _DICT_HANDLER_REQUEST_MODELS and spec.request_model is None
 
     if rm is not None:
 
         async def endpoint(request: Request, body: rm | None = None):  # type: ignore[valid-type]
             if body is None:
+                if _passes_dict:
+                    result = await run_in_threadpool(spec.handler, ctx, {})
+                    return {"ok": True, "data": result}
                 body = rm()
             elif isinstance(body, dict):  # defensive: FastAPI passes validated models,
                 body = rm(**body)  # but keep dict input safe too
-            result = await run_in_threadpool(spec.handler, ctx, body)
+            if _passes_dict:
+                # body is a validated overlay model here (never a dict:
+                # FastAPI parses the JSON body into rm first).
+                result = await run_in_threadpool(spec.handler, ctx, body.model_dump())
+            else:
+                result = await run_in_threadpool(spec.handler, ctx, body)
             return {"ok": True, "data": result}
 
     else:
@@ -281,7 +353,14 @@ def create_app(ctx: BridgeContext) -> FastAPI:
         sync_engine.start_flush_loop(interval_s=5.0)  # engine tracks the task itself
         # every order dispatch outcome flows to dashboard + server as trade_event
         ctx.trade_metrics.event_sink = lambda evt: bus.publish("trade_event", evt)
-        logger.info("[APP] realtime streaming started (server_channel={})", bool(ctx.settings.server_url))
+        # The channel connects with the RESOLVED WS URL (explicit
+        # server_url, else derived from server_base_url), so the log
+        # must use the same resolved URL + token check — with default
+        # settings server_url is "" while the channel is live.
+        logger.info(
+            "[APP] realtime streaming started (server_channel={})",
+            bool(ctx.settings.resolved_server_ws_url.startswith(("ws://", "wss://")) and ctx.settings.server_token),
+        )
         yield
         await channel.stop()
         diagnostics_drain_task.cancel()
@@ -326,7 +405,8 @@ def create_app(ctx: BridgeContext) -> FastAPI:
         description=(
             "**NSE Platform secure local bridge** — one endpoint per command. "
             "The bridge attaches to the client's local MetaTrader 5 terminal through the "
-            "official native C++ IPC driver and exposes exactly the 91 NSE bridge commands "
+            "official native C++ IPC driver and exposes exactly the "
+            f"{len(all_commands())} NSE bridge commands "
             "documented below. All endpoints are uniform `POST` JSON calls returning "
             "`{ok, data}` envelopes; broker rejections carry the official MT5 retcode.\n\n"
             "*Security:* bind is localhost-only by default; a mandatory `X-API-Key` gate "
@@ -481,21 +561,31 @@ def create_app(ctx: BridgeContext) -> FastAPI:
         description="The registry of all NSE bridge commands with categories and mutation flags.",
     )
     async def list_commands():
+        # Envelope matches the other list endpoints (policy/moves,
+        # journal/events): {"ok": true, "data": {"<items>": [...],
+        # "total": N}}. NOTE — response-shape change: this used to
+        # return the bare array as `data`; clients must now read
+        # `data["commands"]` (and `data["total"]`).
+        commands = [
+            {
+                "number": c.number,
+                "name": c.name,
+                "category": c.category,
+                "title": c.title,
+                "description": c.description,
+                "mutates": c.mutates,
+                # Effective request model: the registry spec's own, or
+                # the HTTP-layer overlay for dict-handler commands.
+                "request_model": (_DICT_HANDLER_REQUEST_MODELS.get(c.name) or c.request_model).__name__
+                if (_DICT_HANDLER_REQUEST_MODELS.get(c.name) or c.request_model)
+                else None,
+                "response_model": c.response_model.__name__ if c.response_model else None,
+            }
+            for c in all_commands()
+        ]
         return {
             "ok": True,
-            "data": [
-                {
-                    "number": c.number,
-                    "name": c.name,
-                    "category": c.category,
-                    "title": c.title,
-                    "description": c.description,
-                    "mutates": c.mutates,
-                    "request_model": c.request_model.__name__ if c.request_model else None,
-                    "response_model": c.response_model.__name__ if c.response_model else None,
-                }
-                for c in all_commands()
-            ],
+            "data": {"commands": commands, "total": len(commands)},
         }
 
     # --- local dashboard WebSocket -----------------------------------------

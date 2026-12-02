@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
@@ -403,12 +404,19 @@ def trade_send_pending_order(ctx: BridgeContext, params: PendingOrderRequest) ->
     # P3 v2: order placement goes through the placement wrapper —
     # a placement that times out is TRADE_UNVERIFIED (outcome
     # unknown; reconcile, never blind-retry), not a bare timeout.
+    # Real dispatch duration (Fix 5b): the three record sites below
+    # used to pass a literal 0.0, so pending-order sends always
+    # reported duration_ms 0.0 in trade_metrics.
+    t0 = time.perf_counter()
     result = ctx.driver.run_order_send(
         job, op="order_send_pending", context={"symbol": symbol, "type": params.order_type}
     )
+    ms_send = (time.perf_counter() - t0) * 1000.0
     retcode = int(_f(result, "retcode", 0)) if result is not None else None
     if result is None or retcode == TRADE_RETCODE_CONNECTION:
-        ctx.trade_metrics.record("order_send_pending", "unknown", 0.0, retcode, {"symbol": symbol, "uncertain": True})
+        ctx.trade_metrics.record(
+            "order_send_pending", "unknown", ms_send, retcode, {"symbol": symbol, "uncertain": True}
+        )
         raise BridgeError(
             ErrorCode.TRADE_UNVERIFIED,
             f"Pending order for {symbol} returned "
@@ -423,11 +431,11 @@ def trade_send_pending_order(ctx: BridgeContext, params: PendingOrderRequest) ->
             },
         )
     if retcode not in (TRADE_RETCODE_DONE, TRADE_RETCODE_PLACED):
-        ctx.trade_metrics.record("order_send_pending", "rejected", 0.0, retcode, {"symbol": symbol})
+        ctx.trade_metrics.record("order_send_pending", "rejected", ms_send, retcode, {"symbol": symbol})
         exc = reject(result, "pending_order", symbol)
         exc.details["order_check"] = check
         raise exc
-    ctx.trade_metrics.record("order_send_pending", "done", 0.0, retcode, {"symbol": symbol})
+    ctx.trade_metrics.record("order_send_pending", "done", ms_send, retcode, {"symbol": symbol})
     ticket = int(_f(result, "order", 0) or 0)
     payload = _pending_payload(ctx, symbol, ticket)
     payload["retcode"] = retcode

@@ -1320,7 +1320,10 @@ class CommandExecutor:
                 "completed_at": result.get("completed_at"),
                 "duration_ms": result.get("duration_ms"),
                 "error_code": error.get("code"),
-                "error_message": error.get("message"),
+                # _error_object carries the failure text in "cause"
+                # (there is no "message" key) — reading "message"
+                # made error_message null for every FAILED command.
+                "error_message": error.get("cause") or error.get("message"),
                 "partial": bool(payload.get("partial")) if payload else False,
                 "closed_volume": payload.get("closed_volume") if payload else None,
                 "remaining_volume": payload.get("remaining_volume") if payload else None,

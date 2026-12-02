@@ -30,6 +30,12 @@ from starlette.concurrency import run_in_threadpool
 from ..engine.common import BridgeContext
 from ..mt5.driver import MT5_PRIORITY_BACKGROUND, mt5_priority_scope
 
+# Periodic history backfill cadence for the positions poller (§3.3):
+# sync_history() used to run only on handle_sync_request() (account
+# switch / server sync_request frame), which the platform never sends,
+# so history never synced in normal operation.
+HISTORY_SYNC_INTERVAL_S = 300.0
+
 
 class EventBus:
     """Fan-out of typed events to WS consumers. Slow consumers drop (no backpressure)."""
@@ -156,6 +162,18 @@ async def account_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Event)
             pass
 
 
+async def _run_history_sync(sync_engine: Any) -> None:
+    """Run one periodic history backfill; failures are logged, never raised.
+
+    Runs as a background task from positions_poller so a slow backfill
+    never stalls the 2s positions cadence — and never kills the poller.
+    """
+    try:
+        await sync_engine.sync_history()
+    except Exception as exc:  # noqa: BLE001 — must not kill the poller
+        logger.warning("[STREAM] periodic history sync failed: {}", type(exc).__name__)
+
+
 async def positions_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Event) -> None:
     """Push open-positions snapshots to the server (2s interval).
 
@@ -163,11 +181,18 @@ async def positions_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Even
     ``positions`` sync batch (open positions + pending orders) — to
     the server via the sync engine. The old ``positions_update`` server
     frame no longer exists in v1.
+
+    The snapshot is also fed to the journal diff (the same items the
+    batch carries), and history is backfilled on a periodic timer —
+    both used to happen only via send_positions()/sync_history() on a
+    sync_request, which the platform never sends.
     """
     from ..errors import BridgeError
     from ..mt5.types import build_order_model, build_position_model
 
     interval = 2.0
+    last_history_sync = 0.0
+    history_sync_task: asyncio.Task | None = None
     while not stop.is_set():
         try:
             if ctx.driver.connected:
@@ -189,7 +214,28 @@ async def positions_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Even
                 )
                 sync_engine = getattr(ctx, "sync_engine", None)
                 if sync_engine is not None:
-                    sync_engine.enqueue("positions", sync_engine.positions_items(positions, orders))
+                    items = sync_engine.positions_items(positions, orders)
+                    sync_engine.enqueue("positions", items)
+                    # Journal: the poller used to enqueue directly,
+                    # bypassing send_positions(), so
+                    # _journal_diff_positions never ran and
+                    # /api/v1/journal/events stayed empty. Calling
+                    # send_positions() here would re-fetch the MT5
+                    # snapshot and flush a second batch, so feed the
+                    # journal the items we already built instead
+                    # (one batch, one diff per poll).
+                    sync_engine._journal_diff_positions(items)
+                    # Periodic history backfill (every
+                    # HISTORY_SYNC_INTERVAL_S): sync_history() ran only
+                    # on handle_sync_request(), i.e. never in normal
+                    # operation. Background task so a slow backfill
+                    # never stalls this 2s loop; never overlapping.
+                    now = time.monotonic()
+                    if now - last_history_sync >= HISTORY_SYNC_INTERVAL_S and (
+                        history_sync_task is None or history_sync_task.done()
+                    ):
+                        last_history_sync = now
+                        history_sync_task = asyncio.create_task(_run_history_sync(sync_engine), name="nse-history-sync")
         except BridgeError:
             pass  # not connected — skip silently
         except Exception as exc:  # noqa: BLE001 — a poller must never die on a stray MT5 error
@@ -248,6 +294,10 @@ async def status_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Event) 
     interval = 10.0
     while not stop.is_set():
         try:
+            # Initialised before the subscriber check: with no
+            # subscribers `ops` was never assigned, but the `max(...)`
+            # below reads it — UnboundLocalError every 10s.
+            ops: dict[str, Any] = {}
             if bus.subscriber_count == 0:
                 pass  # nobody is listening
             else:

@@ -688,7 +688,10 @@ def test_diagnostics_report_is_useful_and_redacted(client):
     # Non-secret settings only: no token value, only booleans.
     assert data["settings"]["server_base_url"]
     assert data["settings"]["environment"] == "production"
-    assert data["settings"]["server_url_configured"] is False
+    # Fix 1: the test sets a server token and the default base URL
+    # resolves to the production WS endpoint, so the channel IS
+    # configured (the old code only looked at the empty server_url).
+    assert data["settings"]["server_url_configured"] is True
     assert data["settings"]["network_proxy_configured"] is False
     assert "server_token" not in json.dumps(data["settings"])
 

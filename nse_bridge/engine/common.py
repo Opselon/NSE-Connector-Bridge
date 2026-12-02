@@ -154,6 +154,11 @@ class TradeExecMetrics:
     done: int = 0
     rejected: int = 0
     unknown: int = 0
+    # Pre-send order_check validations (record_precheck): NOT
+    # dispatches, so they never count toward sent/done/rejected,
+    # the dispatch-time totals, or retcodes — one real operation
+    # used to count twice (check retcode 0 + send retcode 10009).
+    prechecks: int = 0
     total_ms: float = 0.0
     max_ms: float = 0.0
     retcodes: dict[str, int] = field(default_factory=dict)
@@ -192,6 +197,32 @@ class TradeExecMetrics:
             self.recent.append(event)
         self._emit(event)
 
+    def record_precheck(self, op: str, ms: float, retcode: int | None, detail: dict[str, Any] | None = None) -> None:
+        """Record a passed ``order_check`` pre-send validation.
+
+        A pre-check is not a dispatch: it increments only
+        ``prechecks`` and is kept in ``recent`` so the diagnostic
+        trail stays complete, but it never touches ``sent``,
+        ``done`` / ``rejected`` / ``unknown``, the dispatch-time
+        totals, or ``retcodes``. It is deliberately NOT emitted on
+        the ``trade_event`` bus — that bus feeds the live trade
+        feed, and a pre-check event there would read as a second
+        dispatch to downstream consumers. Only passing checks are
+        recorded here; a refused check raises ORDER_CHECK_FAILED
+        before this is reached (unchanged behaviour).
+        """
+        event = {
+            "ts": datetime_now_iso(),
+            "op": op,
+            "outcome": "precheck",
+            "retcode": retcode,
+            "duration_ms": round(ms, 2),
+            **(detail or {}),
+        }
+        with self._lock:
+            self.prechecks += 1
+            self.recent.append(event)
+
     def to_dict(self) -> dict[str, Any]:
         with self._lock:
             avg = self.total_ms / self.sent if self.sent else 0.0
@@ -200,6 +231,7 @@ class TradeExecMetrics:
                 "done": self.done,
                 "rejected": self.rejected,
                 "unknown": self.unknown,
+                "prechecks": self.prechecks,
                 "avg_dispatch_ms": round(avg, 2),
                 "max_dispatch_ms": round(self.max_ms, 2),
                 "retcodes": dict(self.retcodes),

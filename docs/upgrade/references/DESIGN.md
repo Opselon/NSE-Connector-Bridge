@@ -517,7 +517,7 @@ unmanaged (seen in sync, not yet adopted)
   freeze windows), `FearGreedState` (FGE — protection delta).
 - **Outputs:** `ManagementAction` { ticket, action
   (hold|breakeven|partial_close|trailing|scale_in|scale_out|close|
-  modify_sltp), volume (for partials), sl, tp, rule_id, reason,
+  modify_sl_tp), volume (for partials), sl, tp, rule_id, reason,
   decision_id } → EXE. And `PositionState` updates → PRE, RCE.
 - **Trigger:** 1-minute server loop over open positions; position
   events (opened/closed/modified in sync); news freeze events.
