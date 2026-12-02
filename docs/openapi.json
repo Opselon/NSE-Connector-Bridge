@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "NSE MT5 Bridge API",
-    "description": "**NSE Platform secure local bridge** — one endpoint per command. The bridge attaches to the client's local MetaTrader 5 terminal through the official native C++ IPC driver and exposes exactly the 91 NSE bridge commands documented below. All endpoints are uniform `POST` JSON calls returning `{ok, data}` envelopes; broker rejections carry the official MT5 retcode.\n\n*Security:* bind is localhost-only by default; a mandatory `X-API-Key` gate protects every /api/v1/ endpoint (auto-generated on first run, stored in the OS secret store); the platform talks to this bridge over an outbound-authenticated WebSocket channel (no inbound ports).\n\n*Real-time:* the local Control Center polls the local API; `/ws/ui` also streams ticks + account updates for local tooling.",
+    "description": "**NSE Platform secure local bridge** — one endpoint per command. The bridge attaches to the client's local MetaTrader 5 terminal through the official native C++ IPC driver and exposes exactly the 93 NSE bridge commands documented below. All endpoints are uniform `POST` JSON calls returning `{ok, data}` envelopes; broker rejections carry the official MT5 retcode.\n\n*Security:* bind is localhost-only by default; a mandatory `X-API-Key` gate protects every /api/v1/ endpoint (auto-generated on first run, stored in the OS secret store); the platform talks to this bridge over an outbound-authenticated WebSocket channel (no inbound ports).\n\n*Real-time:* the local Control Center polls the local API; `/ws/ui` also streams ticks + account updates for local tooling.",
     "version": "1.4.1"
   },
   "paths": {
@@ -1679,8 +1679,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -1729,8 +1728,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -1779,8 +1777,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -1829,8 +1826,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -1879,8 +1875,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -1929,8 +1924,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -1979,8 +1973,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -2029,8 +2022,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -2079,8 +2071,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -2129,8 +2120,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -2179,8 +2169,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -2229,8 +2218,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -2279,8 +2267,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -2329,8 +2316,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SpreadHistoryRequest"
                   },
                   {
                     "type": "null"
@@ -2379,8 +2365,7 @@
               "schema": {
                 "anyOf": [
                   {
-                    "additionalProperties": true,
-                    "type": "object"
+                    "$ref": "#/components/schemas/SymbolRequest"
                   },
                   {
                     "type": "null"
@@ -10127,6 +10112,36 @@
         ],
         "title": "SimpleOrderRequest"
       },
+      "SpreadHistoryRequest": {
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Symbol",
+            "description": "Broker symbol, e.g. EURUSD or XAUUSD"
+          },
+          "minutes": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Minutes",
+            "description": "Lookback window in minutes (default 60)",
+            "default": 60
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1.0,
+            "title": "Limit",
+            "description": "Max spread points returned (default 500)",
+            "default": 500
+          }
+        },
+        "type": "object",
+        "required": [
+          "symbol"
+        ],
+        "title": "SpreadHistoryRequest",
+        "description": "Request body for get_market_spread_history (handler reads\n``params[\"minutes\"]`` / ``params[\"limit\"]`` with the same\ndefaults). No upper bound is imposed: the handler clamps\n``minutes`` to 1440 and caps the series by ``limit`` itself.\nValues below 1 are a 422 now instead of being clamped (minutes)\nor crashing the handler (limit=0 divided by zero)."
+      },
       "SpreadHistoryResponse": {
         "properties": {
           "symbol": {
@@ -10943,6 +10958,22 @@
           "ask"
         ],
         "title": "SymbolPriceResponse"
+      },
+      "SymbolRequest": {
+        "properties": {
+          "symbol": {
+            "type": "string",
+            "minLength": 1,
+            "title": "Symbol",
+            "description": "Broker symbol, e.g. EURUSD or XAUUSD"
+          }
+        },
+        "type": "object",
+        "required": [
+          "symbol"
+        ],
+        "title": "SymbolRequest",
+        "description": "Single-symbol request body shared by the get_symbol_* /\nget_market_* commands whose handlers read ``params[\"symbol\"]``."
       },
       "SymbolResolveRequest": {
         "properties": {
