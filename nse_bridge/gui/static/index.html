@@ -121,10 +121,17 @@ nav::-webkit-scrollbar{display:none}
 main{
   flex:1;display:flex;flex-direction:column;min-width:0;
   background:
-    radial-gradient(900px 420px at 14% -8%, rgba(79,142,247,.09), transparent 60%),
-    radial-gradient(700px 360px at 88% -6%, rgba(52,211,153,.06), transparent 55%),
+    radial-gradient(960px 440px at 12% -10%, rgba(79,142,247,.11), transparent 60%),
+    radial-gradient(760px 380px at 88% -8%, rgba(52,211,153,.07), transparent 55%),
+    radial-gradient(rgba(148,163,184,.06) 1px, transparent 1px),
     var(--bg);
+  background-size:auto, auto, 22px 22px, auto;
 }
+html[data-density='compact'] .content{padding:var(--sp-3) var(--sp-4)}
+html[data-density='compact'] .card{padding:var(--sp-3) var(--sp-4);margin-bottom:var(--sp-3)}
+html[data-density='compact'] .grid{gap:var(--sp-3);margin-bottom:var(--sp-3)}
+html[data-density='compact'] td,html[data-density='compact'] th{padding:5px 8px;font-size:12.5px}
+html[data-density='compact'] .kv{padding:4px 0}
 .topbar{
   display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-3) var(--sp-6);
   border-bottom:1px solid var(--line);background:var(--surface-glass);backdrop-filter:blur(12px);
@@ -173,14 +180,38 @@ main{
 .topo-node .tn-lbl{font-size:10.5px;text-transform:uppercase;letter-spacing:1px;color:var(--txt-faint);font-weight:700;display:flex;justify-content:space-between;align-items:center}
 .topo-node .tn-val{font-size:var(--fs-m);font-weight:700;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .topo-node .tn-sub{font-size:var(--fs-xs);color:var(--txt-dim);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.topo-link{display:flex;align-items:center;justify-content:center;position:relative;height:2px;background:var(--line-strong);margin:0 4px}
-.topo-link.up{background:var(--ok)}
+.topo-link{display:flex;align-items:center;justify-content:center;position:relative;height:2px;background:var(--line-strong);margin:0 4px;overflow:visible}
+.topo-link.up{background:linear-gradient(90deg,rgba(52,211,153,.35),var(--ok),rgba(52,211,153,.35))}
 .topo-link.warn{background:var(--warn)}
 .topo-link.down{background:var(--err)}
-.topo-link::after{content:'';width:6px;height:6px;border-radius:50%;background:currentColor;color:var(--txt-faint)}
-.topo-link.up::after{color:var(--ok);box-shadow:0 0 8px var(--ok)}
+.topo-link::after{content:'';width:7px;height:7px;border-radius:50%;background:currentColor;color:var(--txt-faint)}
+.topo-link.up::after{color:var(--ok);box-shadow:0 0 10px var(--ok)}
+.topo-link.up::before{content:'';position:absolute;top:-2px;left:0;width:6px;height:6px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok);animation:signalBeat 2.1s linear infinite}
+@keyframes signalBeat{0%{left:0;opacity:0}18%{opacity:1}82%{opacity:1}100%{left:calc(100% - 6px);opacity:0}}
 .topo-link.warn::after{color:var(--warn)}
 .topo-link.down::after{color:var(--err)}
+.readiness-row{display:flex;gap:var(--sp-4);align-items:flex-start;flex-wrap:wrap}
+.ring-gauge{
+  --pct:0;--ring-col:var(--accent);
+  width:68px;height:68px;border-radius:50%;flex:none;position:relative;
+  background:conic-gradient(var(--ring-col) calc(var(--pct) * 1%), var(--surface-3) 0);
+  display:flex;align-items:center;justify-content:center;transition:background var(--t-med) ease;
+}
+.ring-gauge::after{content:'';position:absolute;inset:7px;border-radius:50%;background:var(--surface)}
+.ring-inner{position:relative;z-index:1;display:flex;flex-direction:column;align-items:center;line-height:1.05}
+.ring-inner b{font-size:15px;font-variant-numeric:tabular-nums}
+.ring-inner span{font-size:9.5px;text-transform:uppercase;letter-spacing:.7px;color:var(--txt-faint)}
+.stream-list{max-height:210px;overflow-y:auto;border:1px solid var(--line);border-radius:var(--r-m);background:var(--surface-2)}
+.stream-row{display:flex;align-items:center;gap:var(--sp-3);padding:7px 11px;border-bottom:1px solid var(--line);font-size:var(--fs-s)}
+.stream-row:last-child{border-bottom:none}
+.stream-ts{font-family:var(--mono);font-size:var(--fs-xs);color:var(--txt-faint);flex:none}
+.stream-msg{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--txt-dim)}
+.cmd-snippet{
+  display:flex;align-items:center;gap:var(--sp-2);padding:8px 11px;border-radius:var(--r-s);
+  background:var(--surface-2);border:1px solid var(--line);font-family:var(--mono);font-size:var(--fs-xs);margin-top:6px;
+}
+.cmd-snippet code{flex:1;overflow-x:auto;white-space:nowrap;color:var(--txt)}
+.jk{color:var(--accent)}.js{color:var(--ok)}.jn{color:var(--info)}.jb{color:var(--violet)}
 @media (max-width:980px){
   .topo{grid-template-columns:1fr;gap:8px}
   .topo-link{display:none}
@@ -558,6 +589,9 @@ pre.report{
       <button class="iconbtn" id="btnTopRefresh" type="button" aria-label="Refresh current screen" title="Refresh active screen">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
       </button>
+      <button class="iconbtn" id="densityToggle" type="button" aria-label="Toggle layout density" title="Toggle Comfort / Compact density">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
       <button class="iconbtn" id="themeToggle" type="button" aria-label="Switch theme">
         <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>
       </button>
@@ -577,9 +611,16 @@ pre.report{
           </div>
         </div>
         <div class="card" id="ovNextCard">
-          <h2>What to do next <span id="ovNextState" class="badge gray">checking…</span></h2>
-          <div id="ovNextSteps"><div class="skel" style="width:60%"></div></div>
-          <p class="note">Every item links straight to its fix — guided setup, the MetaTrader screen, or the Platform screen. No dead ends: a red state always says what to do.</p>
+          <h2>System Readiness &amp; What to do next <span id="ovNextState" class="badge gray">checking…</span></h2>
+          <div class="readiness-row">
+            <div class="ring-gauge" id="ovRing" aria-label="Subsystem readiness score">
+              <div class="ring-inner"><b id="ovRingVal">—</b><span>ready</span></div>
+            </div>
+            <div style="flex:1;min-width:240px">
+              <div id="ovNextSteps"><div class="skel" style="width:60%"></div></div>
+              <p class="note">Every item links straight to its fix — guided setup, the MetaTrader screen, or the Platform screen. No dead ends: a red state always says what to do.</p>
+            </div>
+          </div>
         </div>
         <div class="kpi-strip">
           <button class="kpi" type="button" data-kpi-goto="metatrader">
@@ -711,6 +752,15 @@ pre.report{
             <div class="kv"><span class="k">UNKNOWN awaiting reconciliation</span><span class="v" id="ovExUnknown">—</span></div>
             <p class="note">Executed commands come solely from the NSE server channel and report verified local lifecycle + MT5 retcodes.</p>
           </div>
+        </div>
+        <div class="card" id="ovStreamCard">
+          <h2>Live Session Event Stream
+            <span style="display:flex;gap:var(--sp-2);align-items:center">
+              <button class="btn small ghost" id="btnStreamPause" type="button">Pause</button>
+              <button class="btn small ghost" id="btnStreamClear" type="button">Clear</button>
+            </span>
+          </h2>
+          <div class="stream-list" id="ovStreamList"><div class="empty">Waiting for live WebSocket events…</div></div>
         </div>
         <p class="note">Bridge / Platform cards update live over the authenticated local WebSocket feed
           (status + account events); Sync / Updates refresh from the REST API when this screen opens and
@@ -844,6 +894,22 @@ pre.report{
           <button class="btn ghost" id="btnMtOpen" type="button">Open terminal</button>
           <button class="btn ghost" id="btnMtRetry" type="button">Retry diagnostics</button>
           <span class="statusline" id="mtMsg"></span>
+        </div>
+        <div class="grid">
+          <div class="card">
+            <h2>Separated Install Commands (Windows &amp; Linux / Wine)</h2>
+            <div class="note" style="margin-top:0">Windows x64 (PowerShell):</div>
+            <div class="cmd-snippet"><code id="mtWinCmd">irm https://raw.githubusercontent.com/Opselon/NSE-Connector-Bridge/main/scripts/install.ps1 | iex</code><button class="btn small ghost" type="button" data-copy-el="mtWinCmd">Copy</button></div>
+            <div class="note">Linux x64 / arm64 + Wine MetaTrader 5 (Bash):</div>
+            <div class="cmd-snippet"><code id="mtLinCmd">curl -fsSL https://raw.githubusercontent.com/Opselon/NSE-Connector-Bridge/main/scripts/install.sh | bash -s -- --with-wine</code><button class="btn small ghost" type="button" data-copy-el="mtLinCmd">Copy</button></div>
+          </div>
+          <div class="card">
+            <h2>Algo Trading Prerequisites in MT5</h2>
+            <p class="note" style="margin-top:0">Every trade command requires these three terminal settings enabled inside MetaTrader 5:</p>
+            <div class="kv"><span class="k">1. Toolbar button</span><span class="v mono">Algo Trading GREEN (Ctrl+E)</span></div>
+            <div class="kv"><span class="k">2. Terminal options</span><span class="v">Tools → Options → Experts → Allow algorithmic trading</span></div>
+            <div class="kv"><span class="k">3. Python IPC toggle</span><span class="v">UNCHECK “Disable algorithmic trading via external Python API”</span></div>
+          </div>
         </div>
         <p class="note">The bridge never asks for your MT5 password and there is no password field on this
           screen. If no account is logged in, sign in through the MT5 terminal itself
@@ -1523,6 +1589,36 @@ $('themeToggle').addEventListener('click', () => {
   paintThemeIcon();
 });
 paintThemeIcon();
+try {
+  if (localStorage.getItem('nse-density') === 'compact') document.documentElement.setAttribute('data-density', 'compact');
+} catch (e) { /* private mode */ }
+if ($('densityToggle')) $('densityToggle').addEventListener('click', () => {
+  const cur = document.documentElement.getAttribute('data-density') === 'compact' ? 'comfort' : 'compact';
+  if (cur === 'compact') document.documentElement.setAttribute('data-density', 'compact');
+  else document.documentElement.removeAttribute('data-density');
+  try { localStorage.setItem('nse-density', cur); } catch (e) { /* ignore */ }
+  toast('Layout density: ' + cur, 'ok');
+});
+function formatJsonHtml(obj){
+  const raw = JSON.stringify(obj, null, 2) || '{}';
+  return esc(raw).replace(
+    /(&quot;(\\u[a-zA-Z0-9]{4}|\\[^u]|[^\\&])*&quot;)(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?/g,
+    m => {
+      if (m.startsWith('&quot;')) return /:$/.test(m) ? '<span class="jk">' + m + '</span>' : '<span class="js">' + m + '</span>';
+      if (m === 'true' || m === 'false' || m === 'null') return '<span class="jb">' + m + '</span>';
+      return '<span class="jn">' + m + '</span>';
+    }
+  );
+}
+document.querySelectorAll('[data-copy-el]').forEach(btn =>
+  btn.addEventListener('click', async () => {
+    const src = $(btn.dataset.copyEl);
+    if (!src) return;
+    const txt = (src.textContent || '').trim();
+    if (!txt) return;
+    try { await navigator.clipboard.writeText(txt); toast('Copied command to clipboard', 'ok'); }
+    catch (e) { /* clipboard blocked */ }
+  }));
 
 /* ---------- navigation ---------- */
 const TITLES = {
@@ -1577,8 +1673,48 @@ const model = {
 const live = {
   connected: false, ever: false, reconnects: 0, lastEventAt: null,
   lastEventType: null, eventCount: 0, rttSamples: [], lastRttStamp: null,
+  streamPaused: false, streamLog: [],
   backoffIdx: 0, sock: null, bannerTimer: null, retryTimer: null
 };
+function pushStreamEvent(type, d){
+  if (live.streamPaused) return;
+  const ch = (d && d.server_channel) || model.channel || {};
+  let summary = type;
+  if (type === 'status' || type === 'status_update') {
+    summary = 'mt5=' + (d.mt5_state || '—') + ' · ws=' + (ch.connected ? 'LIVE' : (ch.ws_state || '—'))
+      + (ch.ws_rtt_ms != null ? (' · rtt=' + Math.round(Number(ch.ws_rtt_ms)) + 'ms') : '');
+  } else if (type === 'account_update') {
+    summary = 'login=' + maskLogin(d.login) + (d.server ? (' @ ' + d.server) : '') + (d.currency ? (' · ' + d.currency) : '');
+  } else if (d && d.symbol) {
+    summary = String(d.symbol) + (d.bid != null ? (' bid=' + d.bid) : '');
+  }
+  const now = new Date();
+  const ts = now.toTimeString().slice(0, 8);
+  live.streamLog.unshift({ts, type, summary});
+  if (live.streamLog.length > 18) live.streamLog.length = 18;
+  renderStreamList();
+}
+function renderStreamList(){
+  const host = $('ovStreamList');
+  if (!host) return;
+  if (!live.streamLog.length) {
+    host.innerHTML = '<div class="empty">Waiting for live WebSocket events…</div>';
+    return;
+  }
+  host.innerHTML = live.streamLog.map(ev =>
+    '<div class="stream-row"><span class="stream-ts">' + esc(ev.ts) + '</span>'
+    + '<span class="badge info">' + esc(ev.type) + '</span>'
+    + '<span class="stream-msg">' + esc(ev.summary) + '</span></div>'
+  ).join('');
+}
+if ($('btnStreamPause')) $('btnStreamPause').addEventListener('click', () => {
+  live.streamPaused = !live.streamPaused;
+  $('btnStreamPause').textContent = live.streamPaused ? 'Resume' : 'Pause';
+});
+if ($('btnStreamClear')) $('btnStreamClear').addEventListener('click', () => {
+  live.streamLog = [];
+  renderStreamList();
+});
 
 /* ---------- WebSocket live feed (cookie-authenticated upgrade) ---------- */
 const WS_BACKOFF = [1000, 2000, 4000, 8000, 15000, 30000];
@@ -1602,6 +1738,7 @@ function wsConnect(){
     try { msg = JSON.parse(ev.data); } catch (e) { return; }
     if (!msg || !msg.type) return;
     live.lastEventType = msg.type;
+    pushStreamEvent(msg.type, msg.data || {});
     handleBusEvent(msg);
     paintLive();
   };
@@ -2013,6 +2150,14 @@ function renderNextSteps(){
   const mtOk = model.mt5.connected === true;
   const en = model.enrolment || {};
   const ch = model.channel || {};
+  const tradeAllowed = s.mt5 && s.mt5.terminal ? s.mt5.terminal.trade_allowed : undefined;
+  const readyChecks = [mtOk, tradeAllowed === true, en.state === 'registered', Boolean(ch.connected)];
+  const readyN = readyChecks.filter(Boolean).length;
+  if ($('ovRing') && $('ovRingVal')) {
+    $('ovRing').style.setProperty('--pct', String(Math.round((readyN / 4) * 100)));
+    $('ovRing').style.setProperty('--ring-col', readyN === 4 ? 'var(--ok)' : (readyN >= 2 ? 'var(--warn)' : 'var(--err)'));
+    $('ovRingVal').textContent = readyN + '/4';
+  }
   if (diag) {
     items.push({tone: 'err', text: diag.title + '. ' + ((diag.recovery && diag.recovery[0]) || ''),
       goto: 'metatrader', label: 'Fix on MetaTrader'});
@@ -2596,7 +2741,7 @@ function openExDrawer(x){
     ['Duration', x.duration_ms != null ? (Math.round(x.duration_ms) + ' ms') : '—'],
     ['Attempts', x.attempts != null ? String(x.attempts) : '—']
   ].map(([k, v]) => '<div class="kv"><span class="k">' + esc(k) + '</span><span class="v mono">' + esc(v) + '</span></div>').join('');
-  $('exDrawerJson').textContent = JSON.stringify(x, null, 2);
+  $('exDrawerJson').innerHTML = formatJsonHtml(x);
   $('exDrawer').classList.add('open');
 }
 function closeExDrawer(){ if ($('exDrawer')) $('exDrawer').classList.remove('open'); }
@@ -2808,7 +2953,7 @@ $('btnDgReport').addEventListener('click', async () => {
     let mt5rep = null;
     try { mt5rep = await post('/api/v1/get_mt5_diagnostic_report'); } catch (e) { mt5rep = {error: e.message || String(e)}; }
     diagReport = {report, mt5_diagnostic_report: mt5rep};
-    $('dgReport').textContent = JSON.stringify(diagReport, null, 2);
+    $('dgReport').innerHTML = formatJsonHtml(diagReport);
     $('dgReportWrap').hidden = false;
     $('btnDgCopy').disabled = false;
     $('btnDgDownload').disabled = false;
@@ -3260,6 +3405,7 @@ const CMD_ITEMS = [
   {id: 'act-reconn-ws', title: 'Reconnect server channel', desc: 'Restart outbound WebSocket channel', run: () => $('btnRestartChannel').click()},
   {id: 'act-reconn-mt5', title: 'Retry MT5 diagnostics / connect', desc: 'Reconnect local MT5 driver', run: () => retryMt5Diagnostics()},
   {id: 'act-theme', title: 'Toggle dark / light theme', desc: 'Switch color theme', run: () => $('themeToggle').click()},
+  {id: 'act-density', title: 'Toggle layout density', desc: 'Switch Comfort / Compact spacing', run: () => $('densityToggle') && $('densityToggle').click()},
   {id: 'act-setup', title: 'Open guided setup', desc: 'Launch 9-step onboarding flow', run: () => openOnboarding()}
 ];
 let cmdIdx = 0;
@@ -3293,13 +3439,33 @@ $('cmdInput').addEventListener('keydown', e => {
   else if (e.key === 'Enter' && hits[cmdIdx]) { e.preventDefault(); closeCmdPalette(); hits[cmdIdx].run(); }
   else if (e.key === 'Escape') { e.preventDefault(); closeCmdPalette(); }
 });
+let _chordG = false;
+let _chordTimer = null;
+const _CHORD_MAP = {o:'overview', p:'platform', m:'metatrader', a:'account', y:'symbols', x:'execution', d:'diagnostics', u:'updates', s:'settings'};
 document.addEventListener('keydown', e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     if ($('cmdOverlay').classList.contains('open')) closeCmdPalette(); else openCmdPalette();
-  } else if (e.key === 'Escape') {
+    return;
+  }
+  if (e.key === 'Escape') {
     if ($('cmdOverlay').classList.contains('open')) closeCmdPalette();
     else if ($('exDrawer') && $('exDrawer').classList.contains('open')) closeExDrawer();
+    return;
+  }
+  const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+  if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  if (_chordG && _CHORD_MAP[k]) {
+    e.preventDefault();
+    _chordG = false;
+    show(_CHORD_MAP[k]);
+    return;
+  }
+  if (k === 'g') {
+    _chordG = true;
+    clearTimeout(_chordTimer);
+    _chordTimer = setTimeout(() => { _chordG = false; }, 900);
   }
 });
 
