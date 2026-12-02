@@ -68,7 +68,9 @@ def test_four_real_operations_count_once():
 
 def test_to_dict_keeps_all_existing_fields():
     """Additive-only: the prechecks field is added, no existing
-    metric field is renamed or removed."""
+    metric field is renamed or removed. The rebase onto #53 keeps
+    #54's separate ``order_checks`` counter alongside ``prechecks``
+    (both counters, both to_dict keys — see common.py)."""
     snapshot = TradeExecMetrics().to_dict()
     assert set(snapshot) == {
         "orders_sent",
@@ -76,6 +78,7 @@ def test_to_dict_keeps_all_existing_fields():
         "rejected",
         "unknown",
         "prechecks",
+        "order_checks",
         "avg_dispatch_ms",
         "max_dispatch_ms",
         "retcodes",

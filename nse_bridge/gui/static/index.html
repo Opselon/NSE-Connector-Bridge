@@ -2165,7 +2165,6 @@ function renderNextSteps(){
     items.push({tone: 'warn', text: 'MetaTrader 5 is not attached yet. Start the terminal, sign in inside MT5, then press Connect.',
       goto: 'metatrader', label: 'Go to MetaTrader'});
   }
-  const tradeAllowed = s.mt5 && s.mt5.terminal ? s.mt5.terminal.trade_allowed : undefined;
   if (mtOk && tradeAllowed === false) {
     items.push({tone: 'err',
       text: 'Algo Trading is OFF in the terminal — every trade command would be rejected (retcode 10027). In MT5: the Algo Trading button must be GREEN (Ctrl+E), Tools → Options → Experts → “Allow algorithmic trading” checked, and “Disable algorithmic trading via external Python API” UNCHECKED.',
