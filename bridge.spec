@@ -79,6 +79,7 @@ except Exception:  # noqa: BLE001 — a backend missing on this host is not fata
     pass
 
 datas += [("nse_bridge/gui/static", "nse_bridge/gui/static")]
+datas += [("nse_bridge/mt5/wine_worker.py", "nse_bridge/mt5")]
 # The application icon as a runtime data file (in addition to the
 # exe resource below): the splash window and the pywebview window
 # load it at runtime via nse_bridge.gui.icon.app_icon_path()

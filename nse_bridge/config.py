@@ -205,6 +205,10 @@ class BridgeSettings(BaseSettings):
     # Env: NSE_BRIDGE_MT5_CUSTOM_TERMINAL_DIRS. Discovery only reads —
     # it never overwrites the configured mt5_terminal_path.
     mt5_custom_terminal_dirs: str = ""
+    # Cross-OS Wine settings (used on Linux/macOS to attach natively to MT5
+    # inside a Wine prefix via WineMt5Proxy). Empty = auto-discover.
+    wine_prefix: str = ""
+    wine_python_path: str = ""
     mt5_login: int | None = None  # optional explicit login (fail-safe check only)
     # NOTE: there is deliberately NO mt5_password field. The user signs in
     # through MT5 itself; the bridge never asks for or stores the password.
@@ -416,6 +420,8 @@ def persist_settings(settings: BridgeSettings) -> None:
         "bot_symbol",
         "mt5_terminal_path",
         "mt5_custom_terminal_dirs",
+        "wine_prefix",
+        "wine_python_path",
         "update_public_key",
         "mt5_login",
         "mt5_server",

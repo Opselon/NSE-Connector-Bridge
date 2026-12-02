@@ -88,6 +88,8 @@ def _isolate_host_mt5_install(monkeypatch):
     from nse_bridge.mt5 import driver as _driver_module
 
     monkeypatch.setattr(_driver_module, "_standard_terminal_paths", list)
+    monkeypatch.setattr(_driver_module, "_wine_terminal_paths", lambda _settings=None: [])
+    monkeypatch.setattr(_driver_module, "wine_bridge_ready", lambda _settings=None: False)
 
     real_app_paths = _driver_module._app_paths_candidates
     monkeypatch.setattr(

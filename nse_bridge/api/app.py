@@ -28,7 +28,7 @@ from fastapi import Body, FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from loguru import logger
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -190,13 +190,21 @@ def build_endpoint(spec: CommandSpec, ctx: BridgeContext):
     if rm is not None:
 
         async def endpoint(request: Request, body: rm | None = None):  # type: ignore[valid-type]
-            if body is None:
-                if _passes_dict:
-                    result = await run_in_threadpool(spec.handler, ctx, {})
-                    return {"ok": True, "data": result}
-                body = rm()
-            elif isinstance(body, dict):  # defensive: FastAPI passes validated models,
-                body = rm(**body)  # but keep dict input safe too
+            try:
+                if body is None:
+                    if _passes_dict:
+                        result = await run_in_threadpool(spec.handler, ctx, {})
+                        return {"ok": True, "data": result}
+                    body = rm()
+                elif isinstance(body, dict):  # defensive: FastAPI passes validated models,
+                    body = rm(**body)  # but keep dict input safe too
+            except ValidationError as exc:
+                raise BridgeError(
+                    ErrorCode.VALIDATION,
+                    "Request validation failed",
+                    details={"errors": exc.errors(include_url=False)[:20]},
+                    http_status=422,
+                ) from exc
             if _passes_dict:
                 # body is a validated overlay model here (never a dict:
                 # FastAPI parses the JSON body into rm first).

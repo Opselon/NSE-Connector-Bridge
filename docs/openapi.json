@@ -264,6 +264,30 @@
         }
       }
     },
+    "/api/v1/mt5/environment": {
+      "get": {
+        "tags": [
+          "system"
+        ],
+        "summary": "Host OS & Wine runtime capabilities",
+        "description": "Reports host OS/arch, whether the bridge runs inside Wine, detected Wine binaries/prefixes, Wine Python + MetaTrader5 worker availability, and active MT5 IPC backend mode.",
+        "operationId": "get_mt5_environment_api_v1_mt5_environment_get",
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "type": "object",
+                  "title": "Response Get Mt5 Environment Api V1 Mt5 Environment Get"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/mt5/terminals": {
       "get": {
         "tags": [
@@ -10050,6 +10074,30 @@
             ],
             "title": "Mt5 Custom Terminal Dirs",
             "description": "Comma-separated extra directories searched for terminals (custom/portable installs)"
+          },
+          "wine_prefix": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wine Prefix",
+            "description": "Optional Wine prefix path on Linux/macOS (empty = auto-discover ~/.mt5, ~/.wine, bottles)"
+          },
+          "wine_python_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wine Python Path",
+            "description": "Optional path to Windows python.exe inside a Wine prefix (with MetaTrader5 installed)"
           }
         },
         "type": "object",

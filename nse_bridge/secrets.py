@@ -377,6 +377,44 @@ class DevFallbackSecretStore(SecretStore):
 # ---------------------------------------------------------------------------
 # Factory + migration + key bootstrap
 # ---------------------------------------------------------------------------
+class _WineSecretStore(SecretStore):
+    """Scoped fallback store used ONLY inside Wine when WinCred/DPAPI fail."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self._path = Path(data_dir) / "secrets.wine.json"
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _read_all(self) -> dict[str, str]:
+        if not self._path.is_file():
+            return {}
+        try:
+            raw = json.loads(self._path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            raise SecretStoreError(f"cannot read Wine secret file: {exc}") from exc
+        secrets = raw.get("secrets") if isinstance(raw, dict) else None
+        return dict(secrets) if isinstance(secrets, dict) else {}
+
+    def _write_all(self, values: dict[str, str]) -> None:
+        payload = {
+            "_note": "Wine local secret store (WinCred/DPAPI unavailable in this Wine prefix)",
+            "secrets": values,
+        }
+        self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def get_secret(self, name: str) -> str | None:
+        return self._read_all().get(name)
+
+    def set_secret(self, name: str, value: str) -> None:
+        values = self._read_all()
+        values[name] = value
+        self._write_all(values)
+
+    def delete_secret(self, name: str) -> None:
+        values = self._read_all()
+        if values.pop(name, None) is not None:
+            self._write_all(values)
+
+
 def get_secret_store(data_dir: Path, *, allow_dev_fallback: bool = True) -> SecretStore:
     """Return the best available secret store for this platform.
 
@@ -391,6 +429,11 @@ def get_secret_store(data_dir: Path, *, allow_dev_fallback: bool = True) -> Secr
         try:
             return DpapiSecretStore(data_dir)
         except SecretStoreError:
+            from .mt5.wine import is_running_under_wine
+
+            if is_running_under_wine() and allow_dev_fallback:
+                logger.warning("[SECRETS] Wine Credential Manager & DPAPI unavailable — using Wine local secret store")
+                return _WineSecretStore(data_dir)
             raise SecretStoreError(
                 "no usable Windows secret store: Windows Credential Manager (keyring) and DPAPI are both unavailable"
             )

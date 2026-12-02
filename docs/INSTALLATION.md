@@ -60,6 +60,16 @@ Invoke-WebRequest `
 & $script -Channel Stable
 ```
 
+## 2b. Linux (x64 / arm64) — direct install from GitHub (Bash)
+
+```bash
+# Core bridge:
+curl -fsSL https://raw.githubusercontent.com/Opselon/NSE-Connector-Bridge/main/scripts/install.sh | bash
+
+# Bridge + Wine MT5 trading setup (x64 — installs 64-bit ~/.mt5 Wine prefix, Python + MetaTrader5, and MT5):
+curl -fsSL https://raw.githubusercontent.com/Opselon/NSE-Connector-Bridge/main/scripts/install.sh | bash -s -- --with-wine
+```
+
 Options:
 
 | Option | Meaning |

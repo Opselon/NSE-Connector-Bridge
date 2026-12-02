@@ -481,13 +481,16 @@ class ChartService:
         except (TypeError, ValueError):
             poll = CHART_POLL_DEFAULT_S
         poll = max(CHART_POLL_MIN_S, min(CHART_POLL_MAX_S, poll))
+        # Stagger initial poll times so a batch of chart.subscribe frames does
+        # not collide in the same 1 s tick and exhaust the 60/min chart budget.
+        stagger = (len(self._subscriptions) * 1.5) % max(poll, 1)
         self._subscriptions[subscription_id] = ChartSubscription(
             subscription_id=subscription_id,
             symbol=symbol,
             timeframe=timeframe,
             poll_interval_s=poll,
             include_ticks=bool(frame.get("include_ticks", False)),
-            next_poll_at=self.clock(),
+            next_poll_at=self.clock() + stagger,
         )
         logger.info("[CHART] subscribed {} {} every {}s (id {})", symbol, timeframe, poll, subscription_id[:8])
         return None

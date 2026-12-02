@@ -1323,7 +1323,8 @@ class CommandExecutor:
                 # _error_object carries the failure text in "cause"
                 # (there is no "message" key) — reading "message"
                 # made error_message null for every FAILED command.
-                "error_message": error.get("cause") or error.get("message"),
+                # "recovery" is a further fallback (E2E sync fixes).
+                "error_message": error.get("cause") or error.get("message") or error.get("recovery"),
                 "partial": bool(payload.get("partial")) if payload else False,
                 "closed_volume": payload.get("closed_volume") if payload else None,
                 "remaining_volume": payload.get("remaining_volume") if payload else None,

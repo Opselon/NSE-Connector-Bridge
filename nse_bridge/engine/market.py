@@ -11,7 +11,13 @@ from ..errors import BridgeError, ErrorCode
 from ..mt5.types import MarketBookEntryModel
 from .common import BridgeContext
 from .registry import command
-from .symbols import _fresh_tick, _symbol_param
+from .symbols import SymbolRequest, _fresh_tick, _symbol_param
+
+
+class SpreadHistoryRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, description="Exact broker symbol name (e.g. EURUSD)")
+    minutes: int = Field(60, ge=1, le=1440, description="Lookback window in minutes (1..1440)")
+    limit: int = Field(500, ge=1, le=5000, description="Maximum data points returned")
 
 
 class MarketTickResponse(BaseModel):
@@ -84,9 +90,10 @@ class SubscribeResponse(BaseModel):
     category="market",
     title="Get Latest Market Tick",
     description="Latest bid/ask tick for a symbol with freshness + staleness assessment.",
+    request_model=SymbolRequest,
     response_model=MarketTickResponse,
 )
-def get_market_tick(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_market_tick(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     tick = _fresh_tick(ctx, symbol)
     return {"tick": tick.model_dump()}
@@ -98,9 +105,10 @@ def get_market_tick(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[s
     category="market",
     title="Get Market Bid",
     description="Current best bid price.",
+    request_model=SymbolRequest,
     response_model=MarketSideResponse,
 )
-def get_market_bid(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_market_bid(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     tick = _fresh_tick(ctx, symbol)
     return {"symbol": symbol, "price": float(tick.bid or 0.0), "time_utc": tick.time_utc}
@@ -112,9 +120,10 @@ def get_market_bid(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[st
     category="market",
     title="Get Market Ask",
     description="Current best ask price.",
+    request_model=SymbolRequest,
     response_model=MarketSideResponse,
 )
-def get_market_ask(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_market_ask(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     tick = _fresh_tick(ctx, symbol)
     return {"symbol": symbol, "price": float(tick.ask or 0.0), "time_utc": tick.time_utc}
@@ -127,9 +136,10 @@ def get_market_ask(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[st
     title="Get Last Trade Price",
     description="Last executed price from the tick; falls back to the latest M1 bar close when the "
     "broker does not stream last-trade prices (typical for FX).",
+    request_model=SymbolRequest,
     response_model=MarketLastPriceResponse,
 )
-def get_market_last_price(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_market_last_price(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     tick = _fresh_tick(ctx, symbol)
     if tick.last and tick.last > 0:
@@ -166,9 +176,10 @@ def get_market_last_price(ctx: BridgeContext, params: dict[str, Any] | None) -> 
     category="market",
     title="Get Market Depth",
     description="Order book (DOM) snapshot via market_book. Empty when the broker provides no depth for the symbol.",
+    request_model=SymbolRequest,
     response_model=MarketDepthResponse,
 )
-def get_market_depth(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_market_depth(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     ctx.driver.ensure_connected()
     from ..mt5.types import ORDER_TYPE_LABELS
@@ -211,15 +222,20 @@ def get_market_depth(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[
     category="market",
     title="Get Spread History",
     description="Bid/ask spread series over the last N minutes from tick history + summary stats.",
-    request_model=None,
+    request_model=SpreadHistoryRequest,
     response_model=SpreadHistoryResponse,
 )
-def get_market_spread_history(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_market_spread_history(
+    ctx: BridgeContext, params: SpreadHistoryRequest | dict[str, Any] | None
+) -> dict[str, Any]:
     symbol = _symbol_param(params)
-    p = params or {}
-    minutes = int(p.get("minutes", 60))
-    limit = int(p.get("limit", 500))
-    minutes = max(1, min(minutes, 1440))
+    if isinstance(params, SpreadHistoryRequest):
+        minutes = params.minutes
+        limit = params.limit
+    else:
+        p = params or {}
+        minutes = max(1, min(int(p.get("minutes", 60)), 1440))
+        limit = max(1, min(int(p.get("limit", 500)), 5000))
     ctx.driver.ensure_connected()
     offset = ctx.settings.broker_utc_offset_minutes
     now = datetime.now(UTC) + timedelta(minutes=offset)  # broker timebase
@@ -273,9 +289,10 @@ def get_market_spread_history(ctx: BridgeContext, params: dict[str, Any] | None)
     category="market",
     title="Get Tick Volume",
     description="Tick volume of the latest tick and the newest M1 bar.",
+    request_model=SymbolRequest,
     response_model=TickVolumeResponse,
 )
-def get_market_tick_volume(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_market_tick_volume(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     tick = _fresh_tick(ctx, symbol)
 

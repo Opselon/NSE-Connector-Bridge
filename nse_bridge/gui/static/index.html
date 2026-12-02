@@ -92,13 +92,14 @@ aside{
 .logo .s{font-size:var(--fs-xs);color:var(--txt-dim)}
 nav{display:flex;flex-direction:column;gap:2px;margin-top:var(--sp-2)}
 .navitem{
-  display:flex;align-items:center;gap:var(--sp-3);padding:9px var(--sp-3);border-radius:var(--r-m);cursor:pointer;
+  position:relative;display:flex;align-items:center;gap:var(--sp-3);padding:9px var(--sp-3);border-radius:var(--r-m);cursor:pointer;
   color:var(--txt-dim);font-weight:500;border:1px solid transparent;background:none;text-align:left;width:100%;
   transition:background var(--t-fast) ease,color var(--t-fast) ease;
 }
 .navitem svg{width:17px;height:17px;flex:none}
 .navitem:hover{background:var(--surface-hover);color:var(--txt)}
 .navitem.active{background:var(--accent-soft);color:var(--txt);font-weight:600}
+.navitem.active::before{content:'';position:absolute;left:0;top:7px;bottom:7px;width:3px;border-radius:3px;background:var(--accent)}
 .navitem.active svg{color:var(--accent)}
 .side-foot{margin-top:auto;padding:var(--sp-3) var(--sp-2);font-size:var(--fs-xs);color:var(--txt-faint);line-height:1.7}
 .side-foot b{color:var(--txt-dim);font-variant-numeric:tabular-nums}
@@ -107,6 +108,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .topbar{
   display:flex;align-items:center;gap:var(--sp-3);padding:var(--sp-3) var(--sp-6);
   border-bottom:1px solid var(--line);background:var(--surface-2);min-height:56px;flex-wrap:wrap;
+  position:sticky;top:0;z-index:20;
 }
 .topbar h1{font-size:var(--fs-xl);font-weight:700;letter-spacing:.2px}
 .spacer{flex:1}
@@ -117,6 +119,7 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 }
 .iconbtn:hover{color:var(--txt);border-color:var(--line-strong);background:var(--surface-hover)}
 .iconbtn svg{width:16px;height:16px}
+.iconbtn.spinning svg{animation:spin .7s linear infinite}
 
 .chip{
   display:inline-flex;align-items:center;gap:7px;padding:5px 12px;border-radius:999px;font-size:var(--fs-s);
@@ -125,10 +128,64 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .chip b{color:var(--txt);font-weight:600}
 .chip.clickable{cursor:pointer}
 .chip.clickable:hover{border-color:var(--accent);color:var(--txt)}
-.chip .dot{width:8px;height:8px;border-radius:50%;background:var(--txt-faint);flex:none;transition:background var(--t-fast)}
-.chip .dot.on{background:var(--ok)}
+.chip .dot{width:8px;height:8px;border-radius:50%;background:var(--txt-faint);flex:none;transition:background var(--t-fast),box-shadow var(--t-fast)}
+.chip .dot.on{background:var(--ok);box-shadow:0 0 0 3px var(--ok-soft)}
 .chip .dot.warn{background:var(--warn)}
 .chip .dot.off{background:var(--err)}
+
+/* ---------- overview KPI strip & utilities ---------- */
+.kpi-strip{
+  display:grid;gap:var(--sp-3);grid-template-columns:repeat(auto-fit,minmax(200px,1fr));
+  margin-bottom:var(--sp-4);
+}
+.kpi{
+  position:relative;overflow:hidden;background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--line-strong);border-radius:var(--r-l);
+  padding:var(--sp-3) var(--sp-4);box-shadow:var(--shadow);text-align:left;cursor:pointer;
+  transition:border-color var(--t-fast),transform var(--t-fast),background var(--t-fast);
+  display:flex;flex-direction:column;gap:4px;
+}
+.kpi[data-tone='up']{border-left-color:var(--ok)}
+.kpi[data-tone='warn']{border-left-color:var(--warn)}
+.kpi[data-tone='down']{border-left-color:var(--err)}
+.kpi:hover{border-color:var(--accent);background:var(--surface-hover);transform:translateY(-1px)}
+.kpi .klbl{font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:1.1px;color:var(--txt-faint);font-weight:700}
+.kpi .kval{font-size:var(--fs-l);font-weight:700;font-variant-numeric:tabular-nums;display:flex;align-items:center;gap:8px}
+.kpi .ksub{font-size:var(--fs-xs);color:var(--txt-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mono{font-family:var(--mono);font-size:var(--fs-s)}
+.copyable{cursor:pointer;border-bottom:1px dotted var(--line-strong)}
+.copyable:hover{color:var(--accent);border-bottom-color:var(--accent)}
+.seg{display:inline-flex;gap:4px;flex-wrap:wrap}
+.seg button{
+  padding:4px 10px;border-radius:999px;font-size:var(--fs-xs);font-weight:600;
+  border:1px solid var(--line);background:var(--surface-2);color:var(--txt-dim);cursor:pointer;
+  transition:background var(--t-fast),color var(--t-fast),border-color var(--t-fast);
+}
+.seg button:hover{color:var(--txt);border-color:var(--line-strong)}
+.seg button.active{background:var(--accent-soft);color:var(--accent);border-color:var(--accent)}
+.kbd{
+  display:inline-flex;align-items:center;padding:1px 6px;border-radius:5px;font-family:var(--mono);
+  font-size:10.5px;border:1px solid var(--line-strong);background:var(--surface-3);color:var(--txt-dim);
+}
+#cmdOverlay{
+  position:fixed;inset:0;background:rgba(4,8,14,.58);backdrop-filter:blur(3px);
+  display:none;align-items:flex-start;justify-content:center;padding:12vh var(--sp-4);z-index:70;
+}
+#cmdOverlay.open{display:flex}
+.cmd-panel{
+  width:560px;max-width:100%;background:var(--surface);border:1px solid var(--line-strong);
+  border-radius:var(--r-l);box-shadow:var(--shadow);overflow:hidden;
+}
+.cmd-head{display:flex;align-items:center;gap:var(--sp-2);padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--line)}
+.cmd-head input{
+  flex:1;background:transparent;border:none;color:var(--txt);font:var(--fs-m)/1.4 var(--font);outline:none;
+}
+.cmd-list{max-height:340px;overflow-y:auto;padding:var(--sp-2)}
+.cmd-item{
+  width:100%;display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);
+  padding:9px var(--sp-3);border-radius:var(--r-s);border:none;background:none;text-align:left;cursor:pointer;
+}
+.cmd-item:hover,.cmd-item.sel{background:var(--accent-soft);color:var(--txt)}
+.cmd-item .ct{font-weight:600}.cmd-item .cd{font-size:var(--fs-xs);color:var(--txt-dim)}
 
 #liveBanner{
   display:flex;align-items:center;gap:var(--sp-3);padding:8px var(--sp-6);
@@ -164,9 +221,9 @@ main{flex:1;display:flex;flex-direction:column;min-width:0}
 .up{color:var(--ok)}.down{color:var(--err)}.warn{color:var(--warn)}.muted{color:var(--txt-dim)}
 
 /* ---------- tables ---------- */
-.tablewrap{overflow-x:auto;border:1px solid var(--line);border-radius:var(--r-m)}
+.tablewrap{overflow:auto;max-height:480px;border:1px solid var(--line);border-radius:var(--r-m)}
 table{width:100%;border-collapse:collapse;font-size:var(--fs-m);min-width:640px}
-th{color:var(--txt-faint);text-align:left;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line-strong);
+th{position:sticky;top:0;z-index:2;color:var(--txt-faint);text-align:left;font-weight:600;padding:8px 10px;border-bottom:1px solid var(--line-strong);
   font-size:var(--fs-xs);text-transform:uppercase;letter-spacing:.9px;background:var(--surface-2);white-space:nowrap}
 td{padding:7px 10px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;word-break:break-word;vertical-align:top}
 tbody tr:last-child td{border-bottom:none}
@@ -393,7 +450,7 @@ pre.report{
         <span class="lbl">Settings</span></button>
     </nav>
     <div class="side-foot">
-      <span class="full"><b id="sfVer">—</b><br>device <span id="sfDevice">—</span><br></span>
+      <span class="full"><b id="sfVer">—</b> · <span id="sfOs">—</span><br>device <span id="sfDevice">—</span><br></span>
       <a href="/docs" target="_blank" rel="noopener">Swagger API ↗</a>
     </div>
   </aside>
@@ -402,10 +459,17 @@ pre.report{
     <div class="topbar">
       <h1 id="pageTitle">Overview</h1>
       <div class="spacer"></div>
+      <button class="chip clickable" id="btnCmdPalette" type="button" title="Quick jump & actions (Ctrl+K)">
+        Quick jump <span class="kbd">Ctrl+K</span>
+      </button>
       <span class="chip" id="updChip" hidden><b id="updChipText"></b></span>
       <span class="chip"><span class="dot" id="dotMt5"></span> MT5 <b id="chipMt5">—</b></span>
       <span class="chip"><span class="dot" id="dotSrv"></span> Server <b id="chipSrv">—</b></span>
+      <span class="chip" title="WebSocket round-trip latency">RTT <b id="chipRtt">—</b></span>
       <span class="chip"><span class="dot" id="dotLive"></span> Live <b id="chipLive">connecting…</b></span>
+      <button class="iconbtn" id="btnTopRefresh" type="button" aria-label="Refresh current screen" title="Refresh active screen">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 12a9 9 0 11-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </button>
       <button class="iconbtn" id="themeToggle" type="button" aria-label="Switch theme">
         <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/></svg>
       </button>
@@ -429,31 +493,55 @@ pre.report{
           <div id="ovNextSteps"><div class="skel" style="width:60%"></div></div>
           <p class="note">Every item links straight to its fix — guided setup, the MetaTrader screen, or the Platform screen. No dead ends: a red state always says what to do.</p>
         </div>
+        <div class="kpi-strip">
+          <button class="kpi" type="button" data-kpi-goto="metatrader">
+            <span class="klbl">Terminal Link</span>
+            <span class="kval" id="ovKpiMt5">—</span>
+            <span class="ksub" id="ovKpiMt5Sub">waiting for MT5 probe</span>
+          </button>
+          <button class="kpi" type="button" data-kpi-goto="platform">
+            <span class="klbl">Server Channel</span>
+            <span class="kval" id="ovKpiWs">—</span>
+            <span class="ksub" id="ovKpiWsSub">RTT — · reconnects —</span>
+          </button>
+          <button class="kpi" type="button" data-kpi-goto="execution">
+            <span class="klbl">Sync &amp; Queue</span>
+            <span class="kval" id="ovKpiSync">—</span>
+            <span class="ksub" id="ovKpiSyncSub">checkpoint —</span>
+          </button>
+          <button class="kpi" type="button" data-kpi-goto="execution">
+            <span class="klbl">Command Safety</span>
+            <span class="kval" id="ovKpiExec">—</span>
+            <span class="ksub" id="ovKpiExecSub">no recent commands</span>
+          </button>
+        </div>
         <div class="grid">
           <div class="card">
             <h2>Bridge</h2>
             <div class="kv"><span class="k">Version</span><span class="v" id="ovBridgeVer">—</span></div>
             <div class="kv"><span class="k">Uptime</span><span class="v" id="ovUptime">—</span></div>
             <div class="kv"><span class="k">Process ID</span><span class="v" id="ovPid">—</span></div>
-            <div class="kv"><span class="k">Device ID</span><span class="v" id="ovDevice">—</span></div>
+            <div class="kv"><span class="k">Device ID</span><span class="v mono copyable" id="ovDevice" title="Click to copy Device ID">—</span></div>
           </div>
           <div class="card">
             <h2>MetaTrader 5</h2>
             <div class="kv"><span class="k">State</span><span class="v" id="ovMt5State">—</span></div>
-            <div class="kv"><span class="k">Account login</span><span class="v" id="ovMt5Login">—</span></div>
+            <div class="kv"><span class="k">Account login</span><span class="v mono" id="ovMt5Login">—</span></div>
             <div class="kv"><span class="k">Broker server</span><span class="v" id="ovMt5Server">—</span></div>
             <div class="kv"><span class="k">Currency</span><span class="v" id="ovMt5Currency">—</span></div>
           </div>
           <div class="card">
             <h2>Platform</h2>
             <div class="kv"><span class="k">Server channel</span><span class="v" id="ovChannelState">—</span></div>
+            <div class="kv"><span class="k">Channel RTT</span><span class="v mono" id="ovWsRtt">—</span></div>
+            <div class="kv"><span class="k">Outbound queue / gate</span><span class="v" id="ovOutboundQ">—</span></div>
             <div class="kv"><span class="k">Channel reconnects</span><span class="v" id="ovChannelReconn">—</span></div>
             <div class="kv"><span class="k">Last heartbeat sent</span><span class="v" id="ovHbOut">—</span></div>
             <div class="kv"><span class="k">Last heartbeat received</span><span class="v" id="ovHbIn">—</span></div>
             <div class="kv"><span class="k">Next WS attempt</span><span class="v" id="ovWsNext">—</span></div>
             <div class="kv"><span class="k">Channel error</span><span class="v" id="ovWsErr">—</span></div>
-            <div class="kv"><span class="k">Platform user</span><span class="v" id="ovUser">—</span></div>
-            <div class="kv"><span class="k">API key</span><span class="v" id="ovKey">—</span></div>
+            <div class="kv"><span class="k">Platform user</span><span class="v mono" id="ovUser">—</span></div>
+            <div class="kv"><span class="k">API key</span><span class="v mono" id="ovKey">—</span></div>
             <div class="kv"><span class="k">Enrolment</span><span class="v" id="ovEnrol">—</span></div>
             <div class="kv"><span class="k">Live feed (this UI)</span><span class="v" id="ovUiFeed">—</span></div>
             <div class="kv"><span class="k">Last live event</span><span class="v" id="ovLastEvent">—</span></div>
@@ -462,7 +550,7 @@ pre.report{
             <h2>Sync</h2>
             <div class="kv"><span class="k">Status</span><span class="v" id="ovSyncState">—</span></div>
             <div class="kv"><span class="k">Queued batches</span><span class="v" id="ovSyncPend">—</span></div>
-            <div class="kv"><span class="k">Checkpoint</span><span class="v" id="ovSyncCp">—</span></div>
+            <div class="kv"><span class="k">Checkpoint</span><span class="v mono" id="ovSyncCp">—</span></div>
             <div class="kv"><span class="k">Network</span><span class="v" id="ovNet">—</span></div>
           </div>
           <div class="card">
@@ -473,13 +561,15 @@ pre.report{
           </div>
           <div class="card">
             <h2>Last execution <span><button class="btn small ghost" id="btnOvEx" type="button">Open Execution</button></span></h2>
-            <div class="kv"><span class="k">Last command</span><span class="v" id="ovExLast">—</span></div>
+            <div class="kv"><span class="k">Last command</span><span class="v mono" id="ovExLast">—</span></div>
             <div class="kv"><span class="k">State</span><span class="v" id="ovExState">—</span></div>
-            <div class="kv"><span class="k">Broker retcode</span><span class="v" id="ovExRetcode">—</span></div>
+            <div class="kv"><span class="k">Duration</span><span class="v" id="ovExDur">—</span></div>
+            <div class="kv"><span class="k">Broker retcode</span><span class="v mono" id="ovExRetcode">—</span></div>
             <div class="kv"><span class="k">Attempts</span><span class="v" id="ovExAttempts">—</span></div>
             <div class="kv"><span class="k">Reconciliation</span><span class="v" id="ovExRecon">—</span></div>
+            <div class="kv"><span class="k">Error / cause</span><span class="v" id="ovExErr">—</span></div>
             <div class="kv"><span class="k">UNKNOWN awaiting reconciliation</span><span class="v" id="ovExUnknown">—</span></div>
-            <p class="note">v1 operations only (close / modify). No new-position trading exists in this bridge version — that needs the platform P3 protocol.</p>
+            <p class="note">Executed commands come solely from the NSE server channel and report verified local lifecycle + MT5 retcodes.</p>
           </div>
         </div>
         <p class="note">Bridge / Platform cards update live over the authenticated local WebSocket feed
@@ -506,6 +596,8 @@ pre.report{
           <div class="card">
             <h2>WebSocket Channel</h2>
             <div class="kv"><span class="k">Server channel</span><span class="v" id="pWsState">—</span></div>
+            <div class="kv"><span class="k">Channel RTT</span><span class="v mono" id="pWsRtt">—</span></div>
+            <div class="kv"><span class="k">Outbound queue / gate</span><span class="v" id="pQueueState">—</span></div>
             <div class="kv"><span class="k">Last connected</span><span class="v" id="pLastConn">—</span></div>
             <div class="kv"><span class="k">Heartbeat sent</span><span class="v" id="pHbOut">—</span></div>
             <div class="kv"><span class="k">Heartbeat received</span><span class="v" id="pHbIn">—</span></div>
@@ -588,6 +680,14 @@ pre.report{
             <div class="kv"><span class="k">Company</span><span class="v" id="mtCompany">—</span></div>
             <div class="kv"><span class="k">Currency</span><span class="v" id="mtCurrency">—</span></div>
             <div class="kv"><span class="k">Account status</span><span class="v" id="mtAccState">—</span></div>
+          </div>
+          <div class="card">
+            <h2>Runtime &amp; Cross-OS / Wine</h2>
+            <div class="kv"><span class="k">Host OS / arch</span><span class="v mono" id="mtRuntimeOs">—</span></div>
+            <div class="kv"><span class="k">IPC backend</span><span class="v" id="mtBackend">—</span></div>
+            <div class="kv"><span class="k">Wine binary</span><span class="v mono" id="mtWineBin">—</span></div>
+            <div class="kv"><span class="k">Wine prefixes</span><span class="v mono" id="mtWinePrefixes">—</span></div>
+            <div class="kv"><span class="k">Wine Python MT5</span><span class="v mono" id="mtWinePy">—</span></div>
           </div>
         </div>
         <div class="card">
@@ -702,10 +802,24 @@ pre.report{
             <div class="kv"><span class="k">UNKNOWN awaiting reconciliation</span><span class="v" id="exUnknown">—</span></div>
             <div class="kv"><span class="k">Executor history</span><span class="v" id="exAvail">—</span></div>
           </div>
+          <div class="card">
+            <h2>Dispatch telemetry</h2>
+            <div class="kv"><span class="k">Recent total / passed / failed</span><span class="v mono" id="exSumCounts">—</span></div>
+            <div class="kv"><span class="k">Broker order checks</span><span class="v mono" id="exOrderChecks">—</span></div>
+            <div class="kv"><span class="k">Avg dispatch latency</span><span class="v mono" id="exAvgMs">—</span></div>
+          </div>
         </div>
         <div class="card">
           <h2>Recent commands
-            <span><button class="btn small ghost" id="btnExRefresh" type="button">Refresh</button></span>
+            <span style="display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap">
+              <span class="seg" id="exFilterSeg" role="group" aria-label="Filter executions by state">
+                <button type="button" class="active" data-ex-filter="ALL">All</button>
+                <button type="button" data-ex-filter="COMPLETED">Completed</button>
+                <button type="button" data-ex-filter="FAILED">Failed</button>
+                <button type="button" data-ex-filter="UNKNOWN">Unknown</button>
+              </span>
+              <button class="btn small ghost" id="btnExRefresh" type="button">Refresh</button>
+            </span>
           </h2>
           <div class="tablewrap"><table>
             <thead><tr><th scope="col">Command</th><th scope="col">Operation</th><th scope="col">Local state</th><th scope="col">Wire status</th><th scope="col">Started</th><th scope="col">Duration</th><th scope="col">Error</th><th scope="col">Broker retcode</th><th scope="col">Attempts</th><th scope="col">Partial close</th></tr></thead>
@@ -831,12 +945,20 @@ pre.report{
       <!-- ================= SETTINGS ================= -->
       <section class="page" id="page-settings" aria-label="Settings">
         <form class="settings card" id="settingsForm" onsubmit="return false">
-          <h2>Bridge settings</h2>
+          <h2>Bridge settings
+            <span class="seg" id="setFilterSeg" role="group" aria-label="Settings categories">
+              <button type="button" class="active" data-set-filter="ALL">All</button>
+              <button type="button" data-set-filter="conn">Connection</button>
+              <button type="button" data-set-filter="trade">Trading</button>
+              <button type="button" data-set-filter="mt5">Terminal &amp; Wine</button>
+              <button type="button" data-set-filter="adv">Advanced</button>
+            </span>
+          </h2>
           <div class="tophint">Secrets are masked: the stored API key is never displayed — paste a new
             value to replace it. Empty text fields clear optional values (no defaults are invented).
             Validation errors from the bridge are shown verbatim.</div>
 
-          <fieldset>
+          <fieldset data-set-group="conn">
             <legend>Connection</legend>
             <div class="row">
               <div class="field">
@@ -867,7 +989,7 @@ pre.report{
             <div class="kv"><span class="k">Log file</span><span class="v" id="logPath">—</span></div>
           </fieldset>
 
-          <fieldset>
+          <fieldset data-set-group="adv">
             <legend>Application</legend>
             <div class="row">
               <div class="field">
@@ -885,7 +1007,7 @@ pre.report{
             </div>
           </fieldset>
 
-          <fieldset>
+          <fieldset data-set-group="trade">
             <legend>Trading identity (read by the server, not a trading screen)</legend>
             <div class="row">
               <div class="field">
@@ -903,7 +1025,7 @@ pre.report{
             </div>
           </fieldset>
 
-          <fieldset>
+          <fieldset data-set-group="mt5">
             <legend>MetaTrader terminal</legend>
             <div class="field">
               <label for="setTerminalPath">Terminal path <small>— terminal64.exe; empty = auto-discovered</small></label>
@@ -913,11 +1035,21 @@ pre.report{
               <label for="setTerminalDirs">Custom terminal directories <small>— comma-separated, for portable installs</small></label>
               <input id="setTerminalDirs" placeholder="D:\MT5\Terminals" spellcheck="false" autocomplete="off">
             </div>
+            <div class="row">
+              <div class="field">
+                <label for="setWinePrefix">Wine prefix (Linux / macOS) <small>— empty = auto-discover (~/.mt5, ~/.wine, CrossOver, Whisky)</small></label>
+                <input id="setWinePrefix" placeholder="~/.mt5" spellcheck="false" autocomplete="off">
+              </div>
+              <div class="field">
+                <label for="setWinePython">Wine Python path <small>— optional python.exe with MetaTrader5 installed</small></label>
+                <input id="setWinePython" placeholder="C:\nse-wine-python\python.exe" spellcheck="false" autocomplete="off">
+              </div>
+            </div>
             <p class="note">Saving a terminal path or directory re-runs discovery immediately; changing the
               path while connected disconnects the driver from the old terminal (reported honestly below).</p>
           </fieldset>
 
-          <fieldset>
+          <fieldset data-set-group="adv">
             <legend>Advanced</legend>
             <div class="row">
               <div class="field">
@@ -944,6 +1076,18 @@ pre.report{
       </section>
     </div>
   </main>
+</div>
+
+<!-- ================= COMMAND PALETTE (Ctrl+K) ================= -->
+<div id="cmdOverlay" role="dialog" aria-modal="true" aria-label="Quick command palette">
+  <div class="cmd-panel">
+    <div class="cmd-head">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>
+      <input id="cmdInput" placeholder="Jump to screen or run action…" autocomplete="off" spellcheck="false">
+      <span class="kbd">Esc</span>
+    </div>
+    <div class="cmd-list" id="cmdList"></div>
+  </div>
 </div>
 
 <!-- ================= ONBOARDING (first run) ================= -->
@@ -1352,6 +1496,19 @@ function hbExact(ch, sent){
   const via = ch.heartbeat_via ? ' via ' + ch.heartbeat_via : '';
   return 'UTC ' + (utc || '—') + ' / local ' + (local || '—') + via;
 }
+function fmtRtt(ch){
+  if (!ch || ch.ws_rtt_ms == null) return '—';
+  return Math.round(Number(ch.ws_rtt_ms)) + ' ms';
+}
+function fmtQueueGate(ch){
+  if (!ch) return {text: '—', cls: ''};
+  const q = ch.outbound_queued != null ? String(ch.outbound_queued) : '0';
+  const pend = ch.pending_results != null ? String(ch.pending_results) : '0';
+  if (ch.send_gated) {
+    return {text: 'gated (' + q + ' queued, ' + pend + ' results)', cls: 'warn'};
+  }
+  return {text: q + ' queued · ' + pend + ' pending results', cls: Number(q) > 0 || Number(pend) > 0 ? 'warn' : 'up'};
+}
 function paintCommon(){
   const st = model.mt5.state;
   setKv('chipMt5', st || '—');
@@ -1360,6 +1517,7 @@ function paintCommon(){
   const ws = wsChip(ch);
   setKv('chipSrv', ws.label);
   $('dotSrv').className = 'dot ' + (ch.connected ? 'on' : (ch.enabled ? 'warn' : 'off'));
+  setKv('chipRtt', fmtRtt(ch));
   if (model.bridge.version) $('sfVer').textContent = 'v' + model.bridge.version;
   if (model.bridge.deviceId) $('sfDevice').textContent = model.bridge.deviceId;
 }
@@ -1385,10 +1543,24 @@ const LOADERS = {};
 function refreshActive(){
   const fn = LOADERS[current];
   if (!fn) return;
+  const btn = $('btnTopRefresh');
+  if (btn) btn.classList.add('spinning');
   Promise.resolve().then(fn).catch(e => {
     if (current === 'overview') setKv('ovSyncState', 'unavailable: ' + (e.message || e), 'down');
+  }).finally(() => {
+    if (btn) btn.classList.remove('spinning');
   });
 }
+if ($('btnTopRefresh')) $('btnTopRefresh').addEventListener('click', refreshActive);
+document.querySelectorAll('[data-kpi-goto]').forEach(el =>
+  el.addEventListener('click', () => show(el.dataset.kpiGoto)));
+document.querySelectorAll('.copyable').forEach(el =>
+  el.addEventListener('click', async () => {
+    const val = (el.textContent || '').trim();
+    if (!val || val === '—') return;
+    try { await navigator.clipboard.writeText(val); toast('Copied: ' + val, 'ok'); }
+    catch (e) { /* clipboard blocked in non-secure context */ }
+  }));
 setInterval(refreshActive, 30000);
 /* 1s ticker: relative-time labels + interpolated uptime */
 setInterval(() => {
@@ -1456,6 +1628,9 @@ function renderOverview(){
   const ch = model.channel || {};
   const ws = wsChip(ch);
   setKv('ovChannelState', ws.label, ws.cls);
+  $('ovWsRtt').textContent = fmtRtt(ch);
+  const qg = fmtQueueGate(ch);
+  setKv('ovOutboundQ', qg.text, qg.cls);
   $('ovChannelReconn').textContent = ch.reconnects != null ? String(ch.reconnects) : '—';
   $('ovHbOut').textContent = ch.last_heartbeat_at ? ago(ch.last_heartbeat_at) : '—';
   $('ovHbOut').title = hbExact(ch, true);
@@ -1495,6 +1670,25 @@ function renderOverview(){
   $('ovUpdStaged').textContent = us && us.staged_version ? 'v' + us.staged_version : '—';
   const setupRow = $('ovSetupRow');
   setupRow.hidden = !(model.enrolment && model.enrolment.state === 'not_configured');
+  /* KPI hero summary strip */
+  const kpiTone = (id, tone) => { const p = $(id) && $(id).closest('.kpi'); if (p) { if (tone) p.setAttribute('data-tone', tone); else p.removeAttribute('data-tone'); } };
+  const mtTone = mt.connected === true ? 'up' : (mt.connected === false ? 'down' : '');
+  setKv('ovKpiMt5', mt.state || '—', mtTone);
+  kpiTone('ovKpiMt5', mtTone);
+  $('ovKpiMt5Sub').textContent = (acct.server || 'server —') + ' · ' + maskLogin(acct.login != null ? acct.login : mt.login);
+  setKv('ovKpiWs', ws.label, ws.cls);
+  kpiTone('ovKpiWs', ws.cls);
+  $('ovKpiWsSub').textContent = 'RTT ' + fmtRtt(ch) + ' · reconnects ' + (ch.reconnects != null ? ch.reconnects : '—');
+  if (sync && sync.available) {
+    const sTone = sync.pending_batches ? 'warn' : 'up';
+    setKv('ovKpiSync', sync.pending_batches ? (sync.pending_batches + ' queued') : 'Synced', sTone);
+    kpiTone('ovKpiSync', sTone);
+    $('ovKpiSyncSub').textContent = 'checkpoint ' + fmtTime(sync.checkpoint);
+  } else {
+    setKv('ovKpiSync', '—');
+    kpiTone('ovKpiSync', '');
+    $('ovKpiSyncSub').textContent = 'sync engine waiting';
+  }
   renderNextSteps();
   renderOvExecution();
 }
@@ -1571,21 +1765,32 @@ function renderOvExecution(){
   const rec = model.execRecent;
   if (!rec) return; /* still loading — keep the '—' placeholders */
   const execs = rec.executions || [];
-  $('ovExUnknown').textContent = String(execs.filter(x => x.state === 'UNKNOWN').length);
+  const unkCount = execs.filter(x => x.state === 'UNKNOWN').length;
+  $('ovExUnknown').textContent = String(unkCount);
+  const exTone = unkCount > 0 ? 'warn' : (execs.length && execs[0].state === 'FAILED' ? 'down' : (execs.length ? 'up' : ''));
+  setKv('ovKpiExec', unkCount > 0 ? (unkCount + ' UNKNOWN') : (execs.length ? execs[0].state : 'Idle'), exTone);
+  const exCard = $('ovKpiExec') && $('ovKpiExec').closest('.kpi');
+  if (exCard) { if (exTone) exCard.setAttribute('data-tone', exTone); else exCard.removeAttribute('data-tone'); }
+  $('ovKpiExecSub').textContent = execs.length
+    ? ((execs[0].operation || '—') + (execs[0].retcode != null ? ' · retcode ' + execs[0].retcode : ''))
+    : 'no server commands yet';
   if (!execs.length) {
     $('ovExLast').textContent = rec.channel_available
       ? 'No server-channel commands yet in this session'
       : 'Server channel never opened — no command history yet';
     setKv('ovExState', '—');
+    $('ovExDur').textContent = '—';
     setKv('ovExRetcode', '—');
     $('ovExAttempts').textContent = '—';
     setKv('ovExRecon', '—');
+    setKv('ovExErr', '—');
     return;
   }
   const x = execs[0];
   $('ovExLast').textContent = (x.operation || '—') + ' · ' + ((x.command_id || '').slice(0, 8));
   setKv('ovExState', x.state || '—',
     x.state === 'COMPLETED' ? 'up' : (x.state === 'UNKNOWN' ? 'warn' : (x.state === 'FAILED' ? 'down' : '')));
+  $('ovExDur').textContent = x.duration_ms == null ? '—' : (Math.round(x.duration_ms) + ' ms');
   /* S4 execution-hardening fields, rendered only when the surface
      carries them (absent pre-S4 → '—', never invented). already_closed
      means the close was a verified no-op (position already gone);
@@ -1614,6 +1819,8 @@ function renderOvExecution(){
     recon = '—'; cls = '';
   }
   setKv('ovExRecon', recon, cls);
+  const errTxt = x.error_code ? (x.error_code + (x.error_message ? ' — ' + x.error_message : '')) : (x.error_message || '—');
+  setKv('ovExErr', errTxt, x.error_code ? 'down' : '');
 }
 $('btnOvEx').addEventListener('click', () => show('execution'));
 $('ovRunSetup').addEventListener('click', () => openOnboarding());
@@ -1662,6 +1869,9 @@ function renderPlatform(){
   const ch = model.channel || {};
   const ws = wsChip(ch);
   setKv('pWsState', ws.label, ws.cls);
+  $('pWsRtt').textContent = fmtRtt(ch);
+  const qg = fmtQueueGate(ch);
+  setKv('pQueueState', qg.text, qg.cls);
   $('pLastConn').textContent = ch.last_connected_at ? ago(ch.last_connected_at) : '—';
   $('pHbOut').textContent = ch.last_heartbeat_at ? ago(ch.last_heartbeat_at) : '—';
   $('pHbOut').title = hbExact(ch, true);
@@ -1788,11 +1998,15 @@ async function loadMetatrader(){
   const results = await Promise.allSettled([
     api('/api/v1/mt5/terminals'),
     post('/api/v1/get_mt5_connection_status'),
-    api('/api/v1/diagnostics/summary')
+    api('/api/v1/diagnostics/summary'),
+    api('/api/v1/mt5/environment')
   ]);
   if (results[2].status === 'fulfilled') { model.summary = results[2].value; absorbSummary(results[2].value); }
   const terms = results[0].status === 'fulfilled' ? results[0].value : null;
   const status = results[1].status === 'fulfilled' ? results[1].value : null;
+  const rt = results[3] && results[3].status === 'fulfilled'
+    ? results[3].value
+    : (model.summary && model.summary.runtime ? model.summary.runtime : null);
   let ver = null, srv = null;
   try { ver = await post('/api/v1/get_mt5_terminal_version'); } catch (e) { /* not connected */ }
   try { srv = await post('/api/v1/get_mt5_server_info'); } catch (e) { /* not connected */ }
@@ -1815,6 +2029,16 @@ async function loadMetatrader(){
   else if (status && status.diagnostic_code === 'MT5_ACCOUNT_NOT_READY') {
     accEl.textContent = 'Not logged in — sign in through MT5'; accEl.className = 'v warn';
   } else { accEl.textContent = 'Not connected'; accEl.className = 'v down'; }
+  if (rt) {
+    $('mtRuntimeOs').textContent = (rt.os || '—') + ' (' + (rt.arch || '—') + ')' + (rt.running_under_wine ? ' · Wine' : '');
+    setKv('mtBackend', human(rt.mt5_backend || rt.mode || 'unknown'),
+      rt.wine_bridge_ready || rt.platform_supported ? 'up' : 'warn');
+    $('mtWineBin').textContent = rt.wine_binary || (rt.running_under_wine ? 'running inside Wine' : 'not installed');
+    $('mtWinePrefixes').textContent = (rt.wine_prefixes && rt.wine_prefixes.length) ? rt.wine_prefixes.join(', ') : '—';
+    setKv('mtWinePy', rt.wine_python || (rt.wine_bridge_ready ? 'ready' : 'not installed — run scripts/wine/setup-wine-mt5.sh'),
+      rt.wine_bridge_ready ? 'up' : '');
+    if ($('sfOs')) $('sfOs').textContent = (rt.os || '') + (rt.running_under_wine ? ' (Wine)' : '');
+  }
   const rows = terms && Array.isArray(terms.terminals)
     ? terms.terminals.map(t => `
       <tr>
@@ -2013,22 +2237,27 @@ function stateBadge(s){
     EXPIRED: 'gray', RECEIVED: 'gray', VALIDATED: 'gray', AUTHORIZED: 'gray', DISPATCHED: 'gray', EXECUTING: 'warnb'}[s] || 'gray';
   return '<span class="badge ' + cls + '">' + esc(s) + '</span>';
 }
-async function loadExecution(){
-  let rec;
-  try { rec = await api('/api/v1/execution/recent'); }
-  catch (e) {
-    $('exRows').innerHTML = '<tr><td colspan="10"><div class="empty">Execution history unavailable: ' + esc(e.message || e) + '</div></td></tr>';
-    return;
-  }
+let exFilter = 'ALL';
+let exCache = null;
+function renderExecutions(){
+  const rec = exCache;
+  if (!rec) return;
   const execs = rec.executions || [];
+  const filtered = exFilter === 'ALL' ? execs : execs.filter(x => x.state === exFilter);
+  const doneN = execs.filter(x => x.state === 'COMPLETED').length;
+  const failN = execs.filter(x => x.state === 'FAILED').length;
+  const unkN = execs.filter(x => x.state === 'UNKNOWN').length;
   $('exPend').textContent = rec.pending_results != null ? String(rec.pending_results) : '—';
-  $('exUnknown').textContent = String(execs.filter(x => x.state === 'UNKNOWN').length);
+  $('exUnknown').textContent = String(unkN);
   $('exAvail').textContent = rec.executor_available ? 'available' : 'not started yet (no commands executed)';
-  $('exRows').innerHTML = execs.length === 0
-    ? '<tr><td colspan="10"><div class="empty">' + (rec.channel_available
-      ? 'No server-channel commands executed yet in this session.'
-      : 'Server channel never opened in this session — no command history exists yet.') + '</div></td></tr>'
-    : execs.map(x => {
+  if ($('exSumCounts')) $('exSumCounts').textContent = execs.length + ' total · ' + doneN + ' ok · ' + failN + ' fail';
+  $('exRows').innerHTML = filtered.length === 0
+    ? '<tr><td colspan="10"><div class="empty">' + (execs.length
+      ? ('No commands matching filter “' + esc(exFilter) + '”.')
+      : (rec.channel_available
+        ? 'No server-channel commands executed yet in this session.'
+        : 'Server channel never opened in this session — no command history exists yet.')) + '</div></td></tr>'
+    : filtered.map(x => {
       const partial = x.partial
         ? ('closed ' + (x.closed_volume != null ? x.closed_volume : '?') + ' · remaining ' + (x.remaining_volume != null ? x.remaining_volume : '?') + ' · ' + (x.reconciled ? 'reconciled' : 'not reconciled'))
         : '—';
@@ -2038,13 +2267,46 @@ async function loadExecution(){
       const attempts = (x.attempts == null ? '—' : String(x.attempts))
         + (x.already_closed ? ' · already closed' : '')
         + (x.no_changes ? ' · no changes' : '');
-      return '<tr><td>' + esc((x.command_id || '').slice(0, 8)) + '</td><td>' + esc(x.operation || '—') + '</td>'
+      const errCell = x.error_code
+        ? ('<span class="down mono">' + esc(x.error_code) + '</span>' + (x.error_message ? ' — ' + esc(x.error_message) : ''))
+        : (x.error_message ? esc(x.error_message) : '—');
+      return '<tr><td><span class="mono copyable" data-copy-cid="' + esc(x.command_id || '') + '" title="Click to copy ' + esc(x.command_id || '') + '">' + esc((x.command_id || '').slice(0, 8)) + '</span></td>'
+        + '<td>' + esc(x.operation || '—') + '</td>'
         + '<td>' + stateBadge(x.state) + '</td><td>' + esc(x.wire_status || '—') + '</td>'
         + '<td>' + fmtTime(x.started_at) + '</td><td>' + (x.duration_ms == null ? '—' : Math.round(x.duration_ms) + ' ms') + '</td>'
-        + '<td>' + esc(x.error_code ? (x.error_code + (x.error_message ? ' — ' + x.error_message : '')) : '—') + '</td>'
-        + '<td>' + esc(rc) + '</td><td>' + esc(attempts) + '</td>'
+        + '<td>' + errCell + '</td>'
+        + '<td class="mono">' + esc(rc) + '</td><td>' + esc(attempts) + '</td>'
         + '<td>' + esc(partial) + '</td></tr>';
     }).join('');
+  $('exRows').querySelectorAll('[data-copy-cid]').forEach(el =>
+    el.addEventListener('click', async () => {
+      const cid = el.dataset.copyCid;
+      if (!cid) return;
+      try { await navigator.clipboard.writeText(cid); toast('Copied command ID: ' + cid, 'ok'); }
+      catch (e) { /* clipboard blocked */ }
+    }));
+}
+document.querySelectorAll('#exFilterSeg [data-ex-filter]').forEach(btn =>
+  btn.addEventListener('click', () => {
+    exFilter = btn.dataset.exFilter || 'ALL';
+    document.querySelectorAll('#exFilterSeg [data-ex-filter]').forEach(b => b.classList.toggle('active', b === btn));
+    renderExecutions();
+  }));
+async function loadExecution(){
+  let rec;
+  try { rec = await api('/api/v1/execution/recent'); }
+  catch (e) {
+    $('exRows').innerHTML = '<tr><td colspan="10"><div class="empty">Execution history unavailable: ' + esc(e.message || e) + '</div></td></tr>';
+    return;
+  }
+  exCache = rec;
+  renderExecutions();
+  api('/api/v1/diagnostics/report').then(r => {
+    const tm = r && r.trade_metrics ? r.trade_metrics : null;
+    if (!tm) return;
+    if ($('exOrderChecks')) $('exOrderChecks').textContent = tm.order_checks != null ? String(tm.order_checks) : '0';
+    if ($('exAvgMs')) $('exAvgMs').textContent = tm.avg_dispatch_ms != null ? (tm.avg_dispatch_ms + ' ms') : '—';
+  }).catch(() => {});
   let jr;
   try { jr = await api('/api/v1/journal/events'); }
   catch (e) { setMsg('jrMsg', 'journal unavailable: ' + (e.message || e), 'down'); return; }
@@ -2345,6 +2607,8 @@ async function loadSettings(){
   $('setStrictMagic').checked = st.strict_magic_guard === true;
   $('setTerminalPath').value = st.mt5_terminal_path || '';
   $('setTerminalDirs').value = st.mt5_custom_terminal_dirs || '';
+  if ($('setWinePrefix')) $('setWinePrefix').value = st.wine_prefix || '';
+  if ($('setWinePython')) $('setWinePython').value = st.wine_python_path || '';
   $('setStreamInt').value = st.stream_account_interval_ms != null ? String(st.stream_account_interval_ms) : '';
   $('setBrokerOffset').value = st.broker_utc_offset_minutes != null ? String(st.broker_utc_offset_minutes) : '';
   setKv('setLocalKey', st.local_api_key_set ? 'set (mandatory gate)' : 'not set', st.local_api_key_set ? '' : 'warn');
@@ -2381,7 +2645,9 @@ $('saveSettings').addEventListener('click', async () => {
     default_timeframe: $('setTimeframe').value.trim(),
     strict_magic_guard: $('setStrictMagic').checked,
     mt5_terminal_path: $('setTerminalPath').value.trim(),
-    mt5_custom_terminal_dirs: $('setTerminalDirs').value.trim()
+    mt5_custom_terminal_dirs: $('setTerminalDirs').value.trim(),
+    wine_prefix: $('setWinePrefix') ? $('setWinePrefix').value.trim() : '',
+    wine_python_path: $('setWinePython') ? $('setWinePython').value.trim() : ''
   };
   if (magic != null) body.magic = magic;
   if (streamInt != null) body.stream_account_interval_ms = streamInt;
@@ -2583,6 +2849,64 @@ function maybeAutoOnboarding(){
   if (notConfigured || noKey) openOnboarding();
 }
 
+/* Command palette (Ctrl+K) */
+const CMD_ITEMS = [
+  ...SCREENS.map(s => ({id: 'go-' + s, title: 'Go to ' + TITLES[s], desc: 'Navigate to screen', run: () => show(s)})),
+  {id: 'act-refresh', title: 'Refresh active screen', desc: 'Reload live data', run: () => refreshActive()},
+  {id: 'act-checks', title: 'Run pre-flight checks', desc: 'Open Platform and run live checklist', run: () => { show('platform'); setTimeout(runChecks, 80); }},
+  {id: 'act-reconn-ws', title: 'Reconnect server channel', desc: 'Restart outbound WebSocket channel', run: () => $('btnRestartChannel').click()},
+  {id: 'act-reconn-mt5', title: 'Retry MT5 diagnostics / connect', desc: 'Reconnect local MT5 driver', run: () => retryMt5Diagnostics()},
+  {id: 'act-theme', title: 'Toggle dark / light theme', desc: 'Switch color theme', run: () => $('themeToggle').click()},
+  {id: 'act-setup', title: 'Open guided setup', desc: 'Launch 9-step onboarding flow', run: () => openOnboarding()}
+];
+let cmdIdx = 0;
+function renderCmdPalette(){
+  const q = ($('cmdInput').value || '').trim().toLowerCase();
+  const hits = CMD_ITEMS.filter(it => !q || it.title.toLowerCase().includes(q) || it.desc.toLowerCase().includes(q));
+  if (cmdIdx >= hits.length) cmdIdx = 0;
+  $('cmdList').innerHTML = hits.length
+    ? hits.map((it, i) => '<button type="button" class="cmd-item' + (i === cmdIdx ? ' sel' : '') + '" data-cmd-idx="' + i + '">'
+      + '<span class="ct">' + esc(it.title) + '</span><span class="cd">' + esc(it.desc) + '</span></button>').join('')
+    : '<div class="empty">No matching screen or action.</div>';
+  $('cmdList').querySelectorAll('[data-cmd-idx]').forEach((b, i) =>
+    b.addEventListener('click', () => { closeCmdPalette(); hits[i].run(); }));
+  return hits;
+}
+function openCmdPalette(){
+  $('cmdInput').value = '';
+  cmdIdx = 0;
+  $('cmdOverlay').classList.add('open');
+  renderCmdPalette();
+  setTimeout(() => $('cmdInput').focus(), 20);
+}
+function closeCmdPalette(){ $('cmdOverlay').classList.remove('open'); }
+if ($('btnCmdPalette')) $('btnCmdPalette').addEventListener('click', openCmdPalette);
+$('cmdOverlay').addEventListener('click', e => { if (e.target === $('cmdOverlay')) closeCmdPalette(); });
+$('cmdInput').addEventListener('input', () => { cmdIdx = 0; renderCmdPalette(); });
+$('cmdInput').addEventListener('keydown', e => {
+  const hits = renderCmdPalette();
+  if (e.key === 'ArrowDown') { e.preventDefault(); cmdIdx = hits.length ? (cmdIdx + 1) % hits.length : 0; renderCmdPalette(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); cmdIdx = hits.length ? (cmdIdx - 1 + hits.length) % hits.length : 0; renderCmdPalette(); }
+  else if (e.key === 'Enter' && hits[cmdIdx]) { e.preventDefault(); closeCmdPalette(); hits[cmdIdx].run(); }
+  else if (e.key === 'Escape') { e.preventDefault(); closeCmdPalette(); }
+});
+document.addEventListener('keydown', e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if ($('cmdOverlay').classList.contains('open')) closeCmdPalette(); else openCmdPalette();
+  } else if (e.key === 'Escape' && $('cmdOverlay').classList.contains('open')) {
+    closeCmdPalette();
+  }
+});
+
+document.querySelectorAll('#setFilterSeg [data-set-filter]').forEach(btn =>
+  btn.addEventListener('click', () => {
+    const grp = btn.dataset.setFilter || 'ALL';
+    document.querySelectorAll('#setFilterSeg [data-set-filter]').forEach(b => b.classList.toggle('active', b === btn));
+    document.querySelectorAll('#settingsForm fieldset[data-set-group]').forEach(fs => {
+      fs.hidden = grp !== 'ALL' && fs.dataset.setGroup !== grp;
+    });
+  }));
 /* ==========================================================================
    boot
    ========================================================================== */
