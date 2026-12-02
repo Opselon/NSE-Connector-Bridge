@@ -17,10 +17,29 @@ and no indicator/risk engine in the client.
   The full 93-command registry stays available **locally**; the server
   channel enforces the 3-op allowlist at the boundary. Never the reverse.
 - **Packaged for six targets, built by CI** (v1.3.0): Windows x64 +
-  ARM64, macOS x64 + arm64, Linux x64 + arm64 — see the release matrix
-  below. Trading needs the Windows x64 build; the other targets run
-  the bridge core (dashboard, platform channel) with MT5 honestly
-  disabled.
+  ARM64, macOS x64 + arm64, Linux x64 + arm64 — plus full **Wine** support
+  on Linux and macOS (native host bridge + Wine IPC worker, or Windows `.exe`
+  inside Wine — see [docs/CROSS_PLATFORM_WINE.md](docs/CROSS_PLATFORM_WINE.md)).
+
+## Quick Install (Separated by OS)
+
+### Windows (PowerShell)
+
+```powershell
+$s = "$env:TEMP\nse-bridge-install.ps1"
+Invoke-WebRequest "https://raw.githubusercontent.com/Opselon/NSE-Connector-Bridge/main/scripts/install.ps1" -OutFile $s
+& $s -Channel Stable
+```
+
+### Linux (Bash)
+
+```bash
+# Linux Core (Control Center, Platform channel, API):
+curl -fsSL https://raw.githubusercontent.com/Opselon/NSE-Connector-Bridge/main/scripts/install.sh | bash
+
+# Linux + Wine MT5 trading support (x64 — installs MT5 + Windows Python IPC in ~/.mt5):
+curl -fsSL https://raw.githubusercontent.com/Opselon/NSE-Connector-Bridge/main/scripts/install.sh | bash -s -- --with-wine
+```
 
 > Contract source of truth: `NSE-CONNECTOR-CONTRACT.md` (CONTRACT v1,
 > NSE-Platform, merged via PR #102). Where this repo and the contract

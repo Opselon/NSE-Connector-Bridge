@@ -159,6 +159,9 @@ class TradeExecMetrics:
     # the dispatch-time totals, or retcodes — one real operation
     # used to count twice (check retcode 0 + send retcode 10009).
     prechecks: int = 0
+    # Pre-trade order_check count (record_order_check): a bare
+    # counter, separate from dispatches, never inflating orders_sent.
+    order_checks: int = 0
     total_ms: float = 0.0
     max_ms: float = 0.0
     retcodes: dict[str, int] = field(default_factory=dict)
@@ -172,6 +175,11 @@ class TradeExecMetrics:
                 self.event_sink(event)
             except Exception:  # noqa: BLE001, S110 — a metrics sink must never raise
                 pass
+
+    def record_order_check(self) -> None:
+        """Count a pre-trade order_check without inflating orders_sent."""
+        with self._lock:
+            self.order_checks += 1
 
     def record(self, op: str, ok: str, ms: float, retcode: int | None, detail: dict[str, Any] | None = None) -> None:
         event = {
@@ -228,6 +236,7 @@ class TradeExecMetrics:
             avg = self.total_ms / self.sent if self.sent else 0.0
             return {
                 "orders_sent": self.sent,
+                "order_checks": self.order_checks,
                 "done": self.done,
                 "rejected": self.rejected,
                 "unknown": self.unknown,

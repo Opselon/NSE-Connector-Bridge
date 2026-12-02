@@ -7,6 +7,7 @@ These sit on top of the command surface — they operate the BRIDGE itself
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import sys
 from dataclasses import asdict
@@ -28,6 +29,7 @@ from ..config import (
 from ..engine.common import BridgeContext, datetime_now_iso
 from ..errors import BridgeError, ErrorCode
 from ..logging_setup import redact_text, sanitize_payload
+from ..mt5.wine import detect_wine_environment, find_wine_binary, host_to_wine_path, wine_prefix_for_path
 from ..secrets import DEVICE_KEY_DESCRIPTION, get_secret_store, is_valid_device_key
 from ..server.errors import ServerError
 from ..updates import Updater
@@ -95,6 +97,12 @@ class SettingsUpdate(BaseModel):
     mt5_custom_terminal_dirs: str | None = Field(
         None, description="Comma-separated extra directories searched for terminals (custom/portable installs)"
     )
+    wine_prefix: str | None = Field(
+        None, description="Optional Wine prefix path on Linux/macOS (empty = auto-discover ~/.mt5, ~/.wine, bottles)"
+    )
+    wine_python_path: str | None = Field(
+        None, description="Optional path to Windows python.exe inside a Wine prefix (with MetaTrader5 installed)"
+    )
 
 
 EDITABLE_KEYS = set(SettingsUpdate.model_fields.keys())
@@ -132,6 +140,8 @@ async def get_settings(request: Request) -> dict[str, Any]:
             "gui_mode": s.gui_mode,
             "mt5_terminal_path": s.mt5_terminal_path,
             "mt5_custom_terminal_dirs": s.mt5_custom_terminal_dirs,
+            "wine_prefix": s.wine_prefix,
+            "wine_python_path": s.wine_python_path,
             "device_id": ctx.get_or_create_device_id(),
             "config_file": str(s.config_file),
             "log_file": str(s.resolved_log_dir / "bridge.log"),
@@ -536,9 +546,10 @@ MT5_DIAGNOSTICS: dict[str, dict[str, Any]] = {
             "itself (dashboard, platform channel, settings, diagnostics) still runs."
         ),
         "recovery": [
-            "To trade, run the Windows x64 build of the bridge on a Windows 10/11 PC with a MetaTrader 5 terminal installed.",
+            "On Linux or macOS, run scripts/wine/setup-wine-mt5.sh (installs Wine MT5 + Windows Python + MetaTrader5) so this native bridge attaches via Wine IPC automatically — or run NSE-MT5-Bridge.exe directly under Wine.",
+            "To trade natively, run the Windows x64 build of the bridge on a Windows 10/11 PC with a MetaTrader 5 terminal installed.",
             "On ARM64 Windows, use the Windows x64 build (it runs under emulation and CAN attach to the terminal) — the native ARM64 build is core-only.",
-            "On this machine you can still enrol the device and watch the platform channel; MT5 features stay disabled until a Windows bridge attaches.",
+            "On this machine you can still enrol the device and watch the platform channel; MT5 features stay disabled until a Windows or Wine MT5 backend attaches.",
         ],
     },
     "MT5_NOT_FOUND": {
@@ -667,6 +678,7 @@ def _discover_terminals(ctx: BridgeContext) -> dict[str, Any]:
         "selected_path": effective or None,
         "configured_path": configured or None,
         "can_open": sys.platform == "win32",
+        "can_open_wine": sys.platform != "win32" and find_wine_binary() is not None,
     }
 
 
@@ -938,6 +950,26 @@ async def post_updates_download(request: Request) -> dict[str, Any]:
 # MetaTrader terminals (discovery + open)
 # ---------------------------------------------------------------------------
 @router.get(
+    "/mt5/environment",
+    summary="Host OS & Wine runtime capabilities",
+    description="Reports host OS/arch, whether the bridge runs inside Wine, detected Wine binaries/prefixes, "
+    "Wine Python + MetaTrader5 worker availability, and active MT5 IPC backend mode.",
+)
+async def get_mt5_environment(request: Request) -> dict[str, Any]:
+    ctx: BridgeContext = request.app.state.ctx
+    state = ctx.driver.connection_state_dict()
+    env = await run_in_threadpool(detect_wine_environment, ctx.settings)
+    return {
+        "ok": True,
+        "data": {
+            **env,
+            "mt5_backend": state.get("mt5_backend"),
+            "platform_supported": state.get("platform_supported", True),
+        },
+    }
+
+
+@router.get(
     "/mt5/terminals",
     summary="Detected MetaTrader 5 terminals",
     description="All discovered terminals (Phase 5): configured path, env var, standard install "
@@ -991,18 +1023,39 @@ async def open_mt5_terminal(request: Request, body: TerminalOpenRequest) -> dict
             "Unknown terminal path — select a discovered terminal first.",
             http_status=422,
         )
-    if sys.platform != "win32":
-        raise BridgeError(
-            ErrorCode.INTERNAL,
-            "Opening a terminal is only supported on Windows — this bridge runs on Linux.",
-            http_status=501,
-        )
     if not Path(body.path).is_file():
         raise BridgeError(
             ErrorCode.NOT_FOUND,
             "Terminal executable not found at the selected path.",
             http_status=404,
         )
+    if sys.platform != "win32":
+        wine_bin = find_wine_binary()
+        prefix = wine_prefix_for_path(body.path)
+        if not wine_bin or prefix is None:
+            os_label = "macOS" if sys.platform == "darwin" else "Linux"
+            raise BridgeError(
+                ErrorCode.INTERNAL,
+                f"Opening a Windows terminal natively is not available on {os_label} without Wine — "
+                "install Wine + run scripts/wine/setup-wine-mt5.sh or set a Wine terminal path.",
+                http_status=501,
+            )
+        win_exe = host_to_wine_path(prefix, body.path)
+        env = dict(os.environ)
+        env["WINEPREFIX"] = str(prefix)
+        try:
+            await asyncio.to_thread(
+                subprocess.Popen,
+                [wine_bin, win_exe],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=env,
+            )
+        except OSError as exc:
+            raise BridgeError(
+                ErrorCode.INTERNAL, f"Could not launch terminal via Wine: {exc}", http_status=500
+            ) from exc
+        return {"ok": True, "data": {"launched": body.path, "via": "wine", "wine_prefix": str(prefix)}}
     try:
         await asyncio.to_thread(subprocess.Popen, [body.path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError as exc:
@@ -1098,6 +1151,7 @@ async def diagnostics_summary(request: Request) -> dict[str, Any]:
             for scenario in SCENARIOS
         }
     state = ctx.driver.connection_state_dict()
+    runtime = await run_in_threadpool(detect_wine_environment, ctx.settings)
     bridge_health, bridge_status, mt5_status = await run_in_threadpool(
         lambda: (
             get_bridge_health(ctx, None),
@@ -1112,6 +1166,7 @@ async def diagnostics_summary(request: Request) -> dict[str, Any]:
             "bridge": bridge_health,
             "bridge_status": bridge_status,
             "mt5": mt5_status,
+            "runtime": runtime,
             "terminals": terminals,
             "network": network,
             "websocket": channel,
@@ -1249,6 +1304,7 @@ async def diagnostics_report(request: Request) -> dict[str, Any]:
             "server_url_configured": bool(
                 ctx.settings.resolved_server_ws_url.startswith(("ws://", "wss://")) and ctx.settings.server_token
             ),
+            "resolved_server_ws_url": ctx.settings.resolved_server_ws_url,
             "network_proxy_configured": bool(ctx.settings.network_proxy),
             "gui_mode": ctx.settings.gui_mode,
             "log_level": ctx.settings.log_level,

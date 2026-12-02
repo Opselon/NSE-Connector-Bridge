@@ -150,6 +150,16 @@ def open_window(
     ``"timeout"`` (the native window never became responsive within
     ``open_timeout_s`` and was closed — the bridge keeps serving).
     """
+    from ..mt5.wine import is_running_under_wine
+
+    if is_running_under_wine():
+        logger.info("[GUI] running under Wine — opening Control Center in host browser")
+        result = open_dashboard(url)
+        if result.ok:
+            logger.info("[GUI] dashboard opened in browser via {}", result.method)
+            return WINDOW_BROWSER
+        logger.error("[GUI] could not open the dashboard in any browser under Wine: {}", result.error)
+        return WINDOW_FAILED
     try:
         import webview  # pywebview
 

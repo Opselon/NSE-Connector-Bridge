@@ -129,6 +129,20 @@ MT5_WINDOWS_REQUIRED_CODE = "MT5_WINDOWS_REQUIRED"
 from loguru import logger
 
 from ..config import BridgeSettings
+from .wine import (
+    WineMt5Proxy,
+    discover_wine_running_terminals,
+    discover_wine_terminals,
+    find_wine_binary,
+    find_wine_python,
+    is_running_under_wine,
+    wine_bridge_ready,
+)
+
+
+def _wine_terminal_paths(settings: BridgeSettings | None = None) -> list[str]:
+    explicit_prefix = getattr(settings, "wine_prefix", "") if settings is not None else ""
+    return discover_wine_terminals(explicit_prefix=explicit_prefix)
 
 
 def _env_terminal_path() -> str | None:
@@ -243,7 +257,7 @@ def _running_terminal_paths(process_list: list[str] | None = None) -> list[str]:
     if process_list is not None:
         return [str(p) for p in process_list]
     if sys.platform != "win32":
-        return []  # LINUX STUB: no Windows process enumeration here.
+        return discover_wine_running_terminals()
     try:
         import ctypes
         from ctypes import wintypes
@@ -588,6 +602,9 @@ def discover_terminals(
     for cand in standard_paths if standard_paths is not None else _standard_terminal_paths():
         if Path(cand).is_file():
             add(cand, "standard")
+    for cand in _wine_terminal_paths(settings):
+        if Path(cand).is_file():
+            add(cand, "wine")
     for cand in _app_paths_candidates(winreg_module):
         add(cand, "registry")
     dirs: list[str] = []
@@ -749,8 +766,30 @@ class Mt5Driver:
             except BaseException as exc:  # noqa: BLE001 — isolate the worker
                 fut.set_exception(exc)
 
+    def _wine_proxy_target(self) -> tuple[str, Path, Path] | None:
+        """When running on POSIX, return ``(wine_bin, prefix, python_exe)`` if usable."""
+        if MT5_PLATFORM_SUPPORTED:
+            return None
+        wine_bin = find_wine_binary()
+        if not wine_bin:
+            return None
+        py_match = find_wine_python(
+            explicit_prefix=getattr(self.settings, "wine_prefix", ""),
+            explicit_python=getattr(self.settings, "wine_python_path", ""),
+        )
+        if py_match is None:
+            return None
+        prefix, py_exe = py_match
+        return wine_bin, prefix, py_exe
+
     def _module(self) -> Any:
         if self._mt5 is None:
+            if not MT5_PLATFORM_SUPPORTED:
+                proxy_target = self._wine_proxy_target()
+                if proxy_target is not None:
+                    wine_bin, prefix, py_exe = proxy_target
+                    self._mt5 = WineMt5Proxy(wine_bin, prefix, py_exe)
+                    return self._mt5
             import MetaTrader5 as mt5  # type: ignore
 
             self._mt5 = mt5
@@ -951,22 +990,35 @@ class Mt5Driver:
             )
 
     def connection_state_dict(self) -> dict[str, Any]:
+        proxy_ready = False if MT5_PLATFORM_SUPPORTED else (self._wine_proxy_target() is not None)
+        can_attach = MT5_PLATFORM_SUPPORTED or proxy_ready
+        under_wine = is_running_under_wine()
+        if isinstance(self._mt5, WineMt5Proxy):
+            backend = "wine_proxy"
+        elif under_wine:
+            backend = "wine_ipc"
+        elif MT5_PLATFORM_SUPPORTED:
+            backend = "native_ipc"
+        else:
+            backend = "wine_proxy_ready" if proxy_ready else "unavailable"
         return {
             "state": self._state,
             "detail": self._state_detail,
             "since": self._state_since.isoformat(),
             "connected": self._connected,
             # Honest capability gate (v1.3.0): on a platform that cannot
-            # load the IPC driver there is no terminal to attach to, so
+            # load the IPC driver (and without a configured Wine Python proxy),
             # the derived code is MT5_WINDOWS_REQUIRED whenever no more
             # specific code was set — never a bare None that the UI
-            # would read as "unknown". An explicitly set code (e.g.
-            # MT5_ACCOUNT_NOT_READY) always wins over the fallback.
+            # would read as "unknown".
             "platform_supported": MT5_PLATFORM_SUPPORTED,
+            "wine_bridge_ready": proxy_ready or wine_bridge_ready(self.settings),
+            "running_under_wine": under_wine,
+            "mt5_backend": backend,
             "pkg_version": self._pkg_version,
             "terminal_version": self._terminal_version,
             "login": self._login,
-            "diagnostic_code": self._diagnostic_code or (None if MT5_PLATFORM_SUPPORTED else MT5_WINDOWS_REQUIRED_CODE),
+            "diagnostic_code": self._diagnostic_code or (None if can_attach else MT5_WINDOWS_REQUIRED_CODE),
             "last_error": self._last_error,
         }
 
@@ -982,16 +1034,15 @@ class Mt5Driver:
     # ------------------------------------------------------------------
     def connect(self) -> dict[str, Any]:
         """Resilient connect (runs on the worker thread). Returns a summary."""
-        if not MT5_PLATFORM_SUPPORTED:
+        if not MT5_PLATFORM_SUPPORTED and self._wine_proxy_target() is None:
             # No MetaTrader5 wheel exists for this platform — attempting
             # the import inside the worker would raise ModuleNotFoundError
             # out of connect() and surface as a bare 500. Fail fast with
             # the structured code the diagnostics surface already reports.
             detail = (
-                "MetaTrader 5 IPC driver is Windows-only — this bridge runs on "
-                f"{sys.platform} ({platform.machine()}), where no MT5 terminal can attach "
-                "(MT5_WINDOWS_REQUIRED). The bridge core (server, UI, platform channel) "
-                "still runs; use the Windows x64 build for trading."
+                "MetaTrader 5 IPC driver requires Windows x64 or Wine — this bridge runs on "
+                f"{sys.platform} ({platform.machine()}) without an active Wine MT5 Python worker "
+                "(MT5_WINDOWS_REQUIRED). Run scripts/wine/setup-wine-mt5.sh or use the Windows x64 build."
             )
             return {
                 "ok": False,
@@ -1212,6 +1263,9 @@ class Mt5Driver:
             self.run(job, op="shutdown")
         except Exception:  # noqa: BLE001, S110
             pass
+        if isinstance(self._mt5, WineMt5Proxy):
+            self._mt5.close()
+            self._mt5 = None
         self._connected = False
         self._set_state("DISCONNECTED", "disconnected")
         return {"ok": True, "state": self._state}

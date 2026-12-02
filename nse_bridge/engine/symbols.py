@@ -20,6 +20,10 @@ class SymbolsListRequest(BaseModel):
     limit: int = Field(200, ge=1, le=5000, description="Max rows returned (server list can be huge)")
 
 
+class SymbolRequest(BaseModel):
+    symbol: str = Field(..., min_length=1, description="Exact broker symbol name (e.g. EURUSD, XAUUSD)")
+
+
 class SymbolListItem(BaseModel):
     name: str
     description: str | None = None
@@ -161,13 +165,12 @@ def get_trading_symbols(ctx: BridgeContext, params: SymbolsListRequest | None) -
     category="symbols",
     title="Get Symbol Info",
     description="Full broker specification of one symbol (digits, point, tick size/value, volumes, stops levels...).",
+    request_model=SymbolRequest,
     response_model=SymbolInfoResponse,
 )
-def get_symbol_info(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
-    symbol = (params or {}).get("symbol")
-    if not symbol:
-        raise BridgeError(ErrorCode.VALIDATION, "symbol is required", http_status=422)
-    spec = require_symbol_info(ctx, str(symbol))
+def get_symbol_info(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
+    symbol = _symbol_param(params)
+    spec = require_symbol_info(ctx, symbol)
     return {"symbol": spec.model_dump()}
 
 
@@ -194,11 +197,15 @@ def _fresh_tick(ctx: BridgeContext, symbol: str):
     return build_tick_model(raw, symbol, ctx.settings.broker_utc_offset_minutes)
 
 
-def _symbol_param(params: dict[str, Any] | None) -> str:
-    symbol = (params or {}).get("symbol")
+def _symbol_param(params: SymbolRequest | BaseModel | dict[str, Any] | None) -> str:
+    if isinstance(params, BaseModel):
+        raw = getattr(params, "symbol", None)
+    else:
+        raw = (params or {}).get("symbol")
+    symbol = str(raw).strip() if raw is not None else ""
     if not symbol:
         raise BridgeError(ErrorCode.VALIDATION, "symbol is required", http_status=422)
-    return str(symbol).strip()
+    return symbol
 
 
 @command(
@@ -207,9 +214,10 @@ def _symbol_param(params: dict[str, Any] | None) -> str:
     category="symbols",
     title="Get Symbol Price",
     description="Live bid/ask (and last deal price) for a symbol.",
+    request_model=SymbolRequest,
     response_model=SymbolPriceResponse,
 )
-def get_symbol_price(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_symbol_price(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     tick = _fresh_tick(ctx, symbol)
     return {
@@ -228,9 +236,10 @@ def get_symbol_price(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[
     category="symbols",
     title="Get Symbol Tick Size",
     description="Minimum price increment (trade_tick_size; falls back to point).",
+    request_model=SymbolRequest,
     response_model=TickSizeResponse,
 )
-def get_symbol_tick_size(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_symbol_tick_size(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     spec = require_symbol_info(ctx, symbol)
     tick_size = spec.trade_tick_size or spec.point
@@ -243,9 +252,10 @@ def get_symbol_tick_size(ctx: BridgeContext, params: dict[str, Any] | None) -> d
     category="symbols",
     title="Get Symbol Point",
     description="One point value for the symbol (e.g. 0.00001 on a 5-digit pair).",
+    request_model=SymbolRequest,
     response_model=PointResponse,
 )
-def get_symbol_point(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_symbol_point(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     spec = require_symbol_info(ctx, symbol)
     return {"symbol": symbol, "point": float(spec.point or 0.0)}
@@ -257,9 +267,10 @@ def get_symbol_point(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[
     category="symbols",
     title="Get Symbol Digits",
     description="Number of price decimal digits.",
+    request_model=SymbolRequest,
     response_model=DigitsResponse,
 )
-def get_symbol_digits(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_symbol_digits(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     spec = require_symbol_info(ctx, symbol)
     return {"symbol": symbol, "digits": int(spec.digits or 0)}
@@ -271,9 +282,10 @@ def get_symbol_digits(ctx: BridgeContext, params: dict[str, Any] | None) -> dict
     category="symbols",
     title="Get Symbol Spread",
     description="Broker-reported spread (points) + live ask-bid spread (price).",
+    request_model=SymbolRequest,
     response_model=SpreadResponse,
 )
-def get_symbol_spread(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_symbol_spread(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     spec = require_symbol_info(ctx, symbol)
     tick = _fresh_tick(ctx, symbol)
@@ -295,9 +307,10 @@ def get_symbol_spread(ctx: BridgeContext, params: dict[str, Any] | None) -> dict
     description="Session statistics for the current trading session. "
     "Note: the official MT5 API does not expose hourly quote/trade session schedules — "
     "these are the live session aggregates the terminal exposes.",
+    request_model=SymbolRequest,
     response_model=SessionsResponse,
 )
-def get_symbol_trading_sessions(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_symbol_trading_sessions(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     ctx.driver.ensure_connected()
 
@@ -340,9 +353,10 @@ def get_symbol_trading_sessions(ctx: BridgeContext, params: dict[str, Any] | Non
     category="symbols",
     title="Get Symbol Trade Constraints",
     description="Trade constraints: volume min/max/step, stops/freeze levels, trade mode, filling, swaps, margins.",
+    request_model=SymbolRequest,
     response_model=ConstraintsResponse,
 )
-def get_symbol_trade_constraints(ctx: BridgeContext, params: dict[str, Any] | None) -> dict[str, Any]:
+def get_symbol_trade_constraints(ctx: BridgeContext, params: SymbolRequest | dict[str, Any] | None) -> dict[str, Any]:
     symbol = _symbol_param(params)
     spec = require_symbol_info(ctx, symbol)
     ctx.driver.ensure_connected()

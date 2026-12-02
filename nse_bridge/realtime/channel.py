@@ -516,6 +516,9 @@ class ServerChannel:
         # so a finished task is never GC'd mid-flight.
         self._chart_request_tasks: set[asyncio.Task[None]] = set()
         self._last_server_frame_at: float = 0.0
+        self._last_hb_sent_mono: float = 0.0
+        self._last_history_sync_at: float = 0.0
+        self._history_sync_task: asyncio.Task[Any] | None = None
         self._last_login: str | None = None
         self._rest = rest_client
         self._sync = sync_engine
@@ -620,6 +623,15 @@ class ServerChannel:
         state["last_heartbeat_received_at"] = self._iso_now()
         state["last_heartbeat_received_at_local"] = self._iso_local_now()
         state["heartbeat_via"] = via
+        if via == "ws" and self._last_hb_sent_mono > 0.0:
+            # Local send→receive diagnostic (E2E sync fixes): time
+            # from our last heartbeat send to this server heartbeat.
+            # Deliberately separate from _last_rtt_ms — only a server
+            # echo of our sent_at_ms / client_time ever feeds the
+            # echo RTT (Fix 8); this value never enters the heartbeat
+            # payload and never shadows the rtt_ms parameter below.
+            ws_rtt_ms = round(max(0.0, (time.monotonic() - self._last_hb_sent_mono) * 1000.0), 2)
+            state["ws_rtt_ms"] = ws_rtt_ms
         if server_time is not None:
             # The server's own clock at the heartbeat (§3.4 response).
             state["last_heartbeat_server_time"] = server_time
@@ -648,6 +660,10 @@ class ServerChannel:
         client_time = self._iso_now()
         self._last_heartbeat_sent_at_ms = sent_at_ms
         self._last_heartbeat_client_time = client_time
+        # Monotonic send timestamp for the local send→receive RTT
+        # diagnostic in _note_heartbeat_received (state["ws_rtt_ms"]);
+        # it never feeds the echo RTT above.
+        self._last_hb_sent_mono = time.monotonic()
         payload: dict[str, Any] = {
             "type": "heartbeat",
             "device_id": self._device_id(),
@@ -837,6 +853,14 @@ class ServerChannel:
                 checkpoint_store=SyncCheckpointStore(self.ctx.settings.data_dir / CHECKPOINT_FILENAME),
             )
             self.ctx.sync_engine = self._sync
+        if self._sync.journal is None:
+            from ..journal.collector import JournalCollector
+
+            self._sync.journal = JournalCollector(
+                checkpoint=self._sync.checkpoint,
+                persist_checkpoint=self._sync._persist_checkpoint,
+                broker_offset_minutes=self.ctx.settings.broker_utc_offset_minutes,
+            )
         if self._chart is None:
             from ..server.chart import bind_mt5_fetchers
 
@@ -1359,6 +1383,18 @@ class ServerChannel:
             # when it did. Unchanged hash = no-op (tracker).
             self._maybe_send_manifest_update()
             self._refresh_queue_state()
+            # Keep history & journal synchronized on a 60 s cadence while registered.
+            now_mono = time.monotonic()
+            if (
+                self._sync is not None
+                and self.ctx.driver.connected
+                and not self.ctx.server_channel_state.get("send_gated")
+                and (self._account_switch_sync_task is None or self._account_switch_sync_task.done())
+                and (self._history_sync_task is None or self._history_sync_task.done())
+                and now_mono - self._last_history_sync_at >= 60.0
+            ):
+                self._last_history_sync_at = now_mono
+                self._history_sync_task = asyncio.create_task(self._sync.sync_history())
             try:
                 await ws.send(json.dumps(self._build_heartbeat_payload()))
                 self._note_heartbeat_sent("ws")
@@ -1447,6 +1483,11 @@ class ServerChannel:
 
     async def _poll_subscription(self, sub: Any) -> None:
         if self._chart is None:
+            return
+        # Keep burst headroom inside the 60/min chart budget so on-demand
+        # chart.request warmups aren't choked by background subscription polls.
+        limiter = self._chart.rate_limiter
+        if limiter.used >= max(1, limiter.limit - 10):
             return
         try:
             candles = await run_in_threadpool(

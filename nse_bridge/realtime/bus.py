@@ -302,20 +302,20 @@ async def status_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Event) 
                 pass  # nobody is listening
             else:
                 ops = ctx.driver.metrics_dict()
-            slowest = max(ops.items(), key=lambda kv: kv[1]["avg_ms"]) if ops else None
-            bus.publish(
-                "status_update",
-                {
-                    "bridge_version": __import__("nse_bridge", fromlist=["BRIDGE_VERSION"]).BRIDGE_VERSION,
-                    "uptime_seconds": round(ctx.uptime_s, 1),
-                    "mt5_state": ctx.driver.connection_state_dict()["state"],
-                    "mt5_connected": ctx.driver.connected,
-                    "subscriptions": len(ctx.subscriptions.snapshot()),
-                    "server_channel": ctx.server_channel_state,
-                    "pid": os.getpid(),
-                    "avg_call_ms": round(slowest[1]["avg_ms"], 2) if slowest else None,
-                },
-            )
+                slowest = max(ops.items(), key=lambda kv: kv[1]["avg_ms"]) if ops else None
+                bus.publish(
+                    "status_update",
+                    {
+                        "bridge_version": __import__("nse_bridge", fromlist=["BRIDGE_VERSION"]).BRIDGE_VERSION,
+                        "uptime_seconds": round(ctx.uptime_s, 1),
+                        "mt5_state": ctx.driver.connection_state_dict()["state"],
+                        "mt5_connected": ctx.driver.connected,
+                        "subscriptions": len(ctx.subscriptions.snapshot()),
+                        "server_channel": ctx.server_channel_state,
+                        "pid": os.getpid(),
+                        "avg_call_ms": round(slowest[1]["avg_ms"], 2) if slowest else None,
+                    },
+                )
         except Exception as exc:  # noqa: BLE001 — a poller must never die on a stray MT5 error
             logger.debug("[STREAM] status poll skipped: {}", exc)
         try:
