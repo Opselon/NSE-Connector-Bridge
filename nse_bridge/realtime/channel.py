@@ -25,8 +25,14 @@ Unknown frames are silently ignored, never fatal.
 
 Frames, client → server (§5.3 ONLY, plus §4.1):
 
-- ``heartbeat`` ``{type, device_id}`` every 15 s (server replies
-  ``heartbeat``; session dead after 45 s without one)
+- ``heartbeat`` ``{type, device_id, sent_at_ms, client_time,
+  rtt_ms?}`` every 15 s (server replies ``heartbeat``; session dead
+  after 45 s without one). ``sent_at_ms`` is epoch milliseconds and
+  ``client_time`` is ISO-8601 UTC; when the server echoes
+  ``sent_at_ms`` back the bridge measures ``rtt_ms`` and includes it
+  in the next heartbeat (and in ``server_channel_state.last_rtt_ms``)
+  so the server can fill ``connector_devices.last_rtt_ms`` / its
+  adaptive TTL — with no echo in the reply no RTT is fabricated.
 - ``action.result`` (§6.5)
 - ``chart.data``, ``chart.tick`` (§17.1)
 - ``manifest.update`` envelope (``event_type: "manifest.update"``,
@@ -42,7 +48,15 @@ acknowledgement IS the ``action.result`` envelope.
 Outbound (§5.3/§5.4): bound 128 messages; results first, chart frames
 second; the oldest unsent chart frame is dropped with a warning when
 full (chart data is re-derivable by re-request, command results are
-not). A full outbound channel MUST NOT block the heartbeat loop —
+not). Chart frames additionally pass the §17.1.3 budget (60/min
+sustained, see ``_enqueue_chart``): the budget is adaptive — a burst
+allowance covers the connect warm-up when the server sends 20+
+subscriptions at once, and a newer pending delta for the same
+subscription coalesces (replaces) the older one instead of consuming
+budget or being dropped. A frame is only dropped once burst +
+sustained budget are both exhausted, and the drop is logged at
+warning with the frame identity, rate-limited so the log cannot
+flood. A full outbound channel MUST NOT block the heartbeat loop —
 heartbeats bypass the queue entirely. Results persist in the bounded
 pending queue across reconnects and are re-sent on reconnect — never
 dropped silently.
@@ -139,6 +153,23 @@ JITTER_MAX_S = 0.1  # §5.4: jitter of subsec_nanos % 100 ms
 #: re-registered within ~a minute of backoff. The count resets on any
 #: successful session or non-auth failure.
 MAX_WS_AUTH_FAILURES = 5
+#: §17.1.3 chart frame budget, adaptive (Fix 7): the sustained rate
+#: stays the 60/min sliding window owned by ``ChartRateLimiter`` in
+#: ``nse_bridge.server.chart`` — this file must not second-guess it —
+#: but a fresh (re)connect legitimately bursts: the server sends 20+
+#: chart subscriptions + warm-up requests at once, and a hard 60/min
+#: cap drops those frames silently. Each session therefore gets a
+#: burst allowance of extra frames, usable only inside the warm-up
+#: window after connect. 60 extra frames over the first 120 s covers
+#: a full 20-subscription warm-up (data + ticks) while the sustained
+#: 60/min still bounds steady state; the allowance does not refill
+#: until the next (re)connect.
+CHART_BURST_FRAMES = 60
+CHART_BURST_WINDOW_S = 120.0
+#: Rate limit for the "chart frame budget exceeded" drop warning:
+#: drops are counted always, but the warning is emitted at most once
+#: per interval so a sustained overload cannot flood bridge.log.
+CHART_DROP_LOG_INTERVAL_S = 10.0
 
 
 def backoff_delay(
@@ -226,6 +257,28 @@ def classify_ws_connect_error(exc: BaseException) -> dict[str, Any]:
     }
 
 
+def _chart_coalesce_key(frame: dict[str, Any]) -> tuple[str, str] | None:
+    """Coalescing key for a chart frame (Fix 7), or None if the frame
+    must never coalesce.
+
+    Only live subscription deltas coalesce: ``chart.data`` with
+    ``status == "ok"`` and ``chart.tick`` frames carrying a
+    ``subscription_id`` — a newer delta for the same subscription
+    supersedes the pending one. Error frames (``status == "error"``,
+    same ``type`` as data frames) and one-shot ``chart.request``
+    answers (``subscription_id`` is None) return None: each is a
+    distinct answer the server must receive.
+    """
+    if frame.get("type") not in ("chart.data", "chart.tick"):
+        return None
+    if frame.get("status") not in (None, "ok"):
+        return None
+    subscription_id = frame.get("subscription_id")
+    if not isinstance(subscription_id, str) or not subscription_id:
+        return None
+    return (str(frame["type"]), subscription_id)
+
+
 class _OutboundQueue:
     """Priority outbound queue (§5.3): results first, chart frames second.
 
@@ -247,7 +300,20 @@ class _OutboundQueue:
         self.maxsize = maxsize
         self._results: deque[dict[str, Any]] = deque()
         self._charts: deque[dict[str, Any]] = deque()
+        # Coalescing side table (Fix 7): coalesce key → the queued
+        # chart frame object for that key. Identity-keyed: a replaced
+        # frame is swapped in the deque and the table together, and a
+        # frame leaving the queue (sent / dropped / cleared) removes
+        # its entry so a later replace can never resurrect it.
+        self._chart_coalesce: dict[Any, dict[str, Any]] = {}
         self._item_ready = asyncio.Event()
+
+    def _forget_chart(self, frame: dict[str, Any]) -> None:
+        """Remove ``frame`` from the coalescing side table, if present."""
+        for key, queued in list(self._chart_coalesce.items()):
+            if queued is frame:
+                del self._chart_coalesce[key]
+                return
 
     def _total(self) -> int:
         return len(self._results) + len(self._charts)
@@ -279,15 +345,44 @@ class _OutboundQueue:
         self._results.append(frame)
         self._item_ready.set()
 
-    def put_chart(self, frame: dict[str, Any]) -> bool:
+    def replace_chart(self, frame: dict[str, Any], key: Any) -> bool:
+        """Coalesce: replace a still-queued chart frame with ``key``.
+
+        Returns True when a pending frame was replaced in place (the
+        queue does not grow, so this succeeds even when the queue is
+        full — a newer delta for the same subscription supersedes the
+        older one, it never waits behind it). The replaced frame is
+        never sent; the newest delta is what the server needs. The
+        key lives in a side table, never inside the frame — nothing
+        internal is ever sent on the wire.
+        """
+        existing = self._chart_coalesce.get(key)
+        if existing is None:
+            return False
+        for index, queued in enumerate(self._charts):
+            if queued is existing:
+                self._charts[index] = frame
+                self._chart_coalesce[key] = frame
+                self._item_ready.set()
+                return True
+        # Side table stale (frame left the queue another way) — drop it.
+        del self._chart_coalesce[key]
+        return False
+
+    def put_chart(self, frame: dict[str, Any], *, coalesce_key: Any = None) -> bool:
         """Enqueue a chart frame. Returns False when the frame was
         dropped (queue full of results — chart data is re-derivable)."""
+        if coalesce_key is not None:
+            self._chart_coalesce[coalesce_key] = frame
         if self._total() >= self.maxsize:
             if self._charts:
-                self._charts.popleft()
+                dropped = self._charts.popleft()
+                self._forget_chart(dropped)
                 self._charts.append(frame)
                 self._item_ready.set()
                 return True
+            if coalesce_key is not None:
+                del self._chart_coalesce[coalesce_key]
             logger.warning(
                 "[CHANNEL] outbound full of results — dropping chart frame "
                 "(symbol={}); chart data is re-derivable by re-request",
@@ -304,6 +399,7 @@ class _OutboundQueue:
         queue (callers re-enqueue from there)."""
         self._results.clear()
         self._charts.clear()
+        self._chart_coalesce.clear()
         self._item_ready.clear()
 
     async def get(self) -> dict[str, Any]:
@@ -319,7 +415,9 @@ class _OutboundQueue:
             if self._results:
                 return self._results.popleft()
             if self._charts:
-                return self._charts.popleft()
+                frame = self._charts.popleft()
+                self._forget_chart(frame)
+                return frame
             await self._item_ready.wait()
 
 
@@ -379,6 +477,24 @@ class ServerChannel:
         # the server MUST reply to each client heartbeat). Updated on
         # session start and on every server ``heartbeat`` frame.
         self._last_heartbeat_reply_at: float = 0.0
+        # Fix 7 (§17.1.3 adaptive chart budget): burst allowance for
+        # the connect warm-up, armed per session in _session().
+        self._chart_burst_remaining = 0
+        self._chart_burst_deadline = 0.0  # time.monotonic() deadline
+        # Fix 7 accounting: frames dropped / coalesced (published in
+        # server_channel_state by _refresh_queue_state; the drop
+        # warning is rate-limited, the counts are not).
+        self._chart_dropped = 0
+        self._chart_coalesced = 0
+        self._chart_dropped_since_log = 0
+        self._chart_last_drop_log_at = 0.0
+        # Fix 8 (heartbeat RTT): timing of the last WS heartbeat SENT,
+        # so a server echo of sent_at_ms / client_time can be turned
+        # into rtt_ms. _last_rtt_ms is None until such an echo arrives
+        # — no RTT is fabricated from an unsolicited server frame.
+        self._last_heartbeat_sent_at_ms: int | None = None
+        self._last_heartbeat_client_time: str | None = None
+        self._last_rtt_ms: int | None = None
         # Pending results are DURABLE (§6.5 + reliability phase): an
         # in-memory-only queue loses acknowledged results on a Bridge
         # restart mid-operation. The store file is created lazily on
@@ -498,7 +614,7 @@ class ServerChannel:
         state["last_heartbeat_sent_at_local"] = self._iso_local_now()
         state["heartbeat_via"] = via
 
-    def _note_heartbeat_received(self, via: str, *, server_time: str | None = None) -> None:
+    def _note_heartbeat_received(self, via: str, *, server_time: str | None = None, rtt_ms: int | None = None) -> None:
         state = self.ctx.server_channel_state
         state["last_server_heartbeat_at"] = time.time()
         state["last_heartbeat_received_at"] = self._iso_now()
@@ -507,6 +623,74 @@ class ServerChannel:
         if server_time is not None:
             # The server's own clock at the heartbeat (§3.4 response).
             state["last_heartbeat_server_time"] = server_time
+        if rtt_ms is not None:
+            # Fix 8: measured round-trip (only ever from a server echo
+            # of our own sent_at_ms / client_time — see
+            # _heartbeat_rtt_from_reply); the dashboard and the next
+            # heartbeat payload read it from here.
+            state["last_rtt_ms"] = rtt_ms
+
+    # ------------------------------------------------------------------
+    # Fix 8 — heartbeat RTT fields (§5.3).
+    # ------------------------------------------------------------------
+    def _build_heartbeat_payload(self) -> dict[str, Any]:
+        """WS heartbeat payload (§5.3).
+
+        ``sent_at_ms`` (epoch milliseconds) + ``client_time`` (ISO-8601
+        UTC) let the server fill ``connector_devices.last_rtt_ms``
+        and its adaptive TTL; ``rtt_ms`` is included only once this
+        bridge has actually measured one from a server echo (see
+        ``_heartbeat_rtt_from_reply``) — it is omitted, never null,
+        until then. The send timestamps are remembered so an echo can
+        be matched to the heartbeat it answers.
+        """
+        sent_at_ms = int(time.time() * 1000)
+        client_time = self._iso_now()
+        self._last_heartbeat_sent_at_ms = sent_at_ms
+        self._last_heartbeat_client_time = client_time
+        payload: dict[str, Any] = {
+            "type": "heartbeat",
+            "device_id": self._device_id(),
+            "sent_at_ms": sent_at_ms,
+            "client_time": client_time,
+        }
+        if self._last_rtt_ms is not None:
+            payload["rtt_ms"] = self._last_rtt_ms
+        return payload
+
+    def _heartbeat_rtt_from_reply(self, msg: dict[str, Any]) -> int | None:
+        """Round-trip ms from a server heartbeat reply, or None.
+
+        Only an ECHO of timing this bridge sent counts: the reply's
+        ``sent_at_ms`` (preferred — unambiguous, clock-independent),
+        or its ``client_time`` matching the last heartbeat sent (then
+        the RTT is measured against that send's local timestamp).
+        A bare ``{"type": "heartbeat"}`` reply — what the current
+        server and all test mocks send — carries no echo, so this
+        returns None and ``last_rtt_ms`` stays unset: no RTT is
+        fabricated, and ``rtt_ms`` awaits a server-side echo. A
+        ``server_time`` field is the server's clock, not an echo, and
+        is deliberately NOT used (clock skew would corrupt the RTT).
+        Out-of-range values (negative, or older than the 45 s session
+        death) are rejected as stale/corrupt rather than recorded.
+        """
+        now_ms = int(time.time() * 1000)
+        echoed = msg.get("sent_at_ms")
+        if isinstance(echoed, (int, float)) and not isinstance(echoed, bool):
+            rtt = now_ms - int(echoed)
+            if 0 <= rtt <= int(self.dead_after_s * 1000):
+                return rtt
+            return None
+        client_time = msg.get("client_time")
+        if (
+            isinstance(client_time, str)
+            and client_time == self._last_heartbeat_client_time
+            and self._last_heartbeat_sent_at_ms is not None
+        ):
+            rtt = now_ms - self._last_heartbeat_sent_at_ms
+            if 0 <= rtt <= int(self.dead_after_s * 1000):
+                return rtt
+        return None
 
     def _refresh_queue_state(self) -> None:
         """Publish bounded-queue depth + send-gate state.
@@ -523,6 +707,13 @@ class ServerChannel:
         state = self.ctx.server_channel_state
         state["outbound_queued"] = self._outbound.total_queued
         state["pending_results"] = len(self._pending_results)
+        # Fix 7: chart budget accounting — drops/coalesces are visible
+        # in the state instead of only in the log.
+        state["chart_frames_dropped"] = self._chart_dropped
+        state["chart_frames_coalesced"] = self._chart_coalesced
+        state["chart_burst_remaining"] = self._chart_burst_remaining
+        if self._last_rtt_ms is not None:
+            state["last_rtt_ms"] = self._last_rtt_ms
         if self._enrolment is not None:
             enrol = self._enrolment.to_dict()
             gated = enrol.get("state") != "registered"
@@ -1036,6 +1227,12 @@ class ServerChannel:
         self._last_server_frame_at = time.monotonic()
         self._last_heartbeat_reply_at = time.monotonic()
         self._session_got_frame = False
+        # Fix 7: arm the connect warm-up burst (§17.1.3 adaptive
+        # budget) — a fresh session is when the server sends 20+
+        # subscriptions at once. The allowance is per session: a
+        # reconnect re-arms it, steady state never refills it.
+        self._chart_burst_remaining = CHART_BURST_FRAMES
+        self._chart_burst_deadline = time.monotonic() + CHART_BURST_WINDOW_S
         # Fresh session: publish the bounded-queue depth + send-gate
         # state so health never shows a stale queue picture.
         self._refresh_queue_state()
@@ -1163,7 +1360,7 @@ class ServerChannel:
             self._maybe_send_manifest_update()
             self._refresh_queue_state()
             try:
-                await ws.send(json.dumps({"type": "heartbeat", "device_id": self._device_id()}))
+                await ws.send(json.dumps(self._build_heartbeat_payload()))
                 self._note_heartbeat_sent("ws")
             except Exception as exc:  # noqa: BLE001 — a failed send ends the session
                 logger.debug("[CHANNEL] heartbeat send failed: {}", type(exc).__name__)
@@ -1274,18 +1471,14 @@ class ServerChannel:
         delta = self._chart.build_delta(sub, candles)
         if not delta:
             return
-        if not self._chart.rate_limiter.would_allow():
-            self._enqueue_chart(
-                build_chart_error_frame(
-                    request_id=None,
-                    subscription_id=sub.subscription_id,
-                    symbol=sub.symbol,
-                    timeframe=sub.timeframe,
-                    code="rate_limited",
-                    message="chart frame budget (60/min) exceeded (§17.1.3)",
-                )
-            )
-            return
+        # No would_allow() pre-check here: _enqueue_chart is the single
+        # choke point (§17.1.3) — it applies the sustained budget, the
+        # connect burst, coalescing, and the rate-limited drop log.
+        # The old pre-check sent a rate_limited error frame instead of
+        # the data, and that error frame was then dropped by the same
+        # exhausted budget in _enqueue_chart anyway, so the server saw
+        # nothing either way; the data frame now gets its chance at
+        # the burst allowance instead of being pre-empted.
         data = build_chart_data_frame(
             request_id=None,
             subscription_id=sub.subscription_id,
@@ -1300,7 +1493,7 @@ class ServerChannel:
                 ticks = await run_in_threadpool(self._chart.fetch_ticks, sub.symbol, 100, None, None)
             except ChartError:
                 return
-            if ticks and self._chart.rate_limiter.would_allow():
+            if ticks:
                 self._enqueue_chart(
                     build_chart_tick_frame(
                         subscription_id=sub.subscription_id,
@@ -1316,10 +1509,72 @@ class ServerChannel:
         self._outbound.put_result(result)
 
     def _enqueue_chart(self, frame: dict[str, Any]) -> None:
-        if self._chart is not None and not self._chart.rate_limiter.allow():
-            logger.warning("[CHANNEL] chart frame budget exceeded — dropping frame (§17.1.3)")
+        """Enqueue a chart frame under the §17.1.3 budget, adaptive.
+
+        Order of preference — coalesce, sustained budget, burst,
+        drop (never silently):
+
+        1. Coalesce: a newer pending delta for the same subscription
+           replaces the older one in the queue (no budget consumed,
+           no frame lost — the server only ever needed the newest
+           delta). Error frames and one-shot ``chart.request`` answers
+           (no ``subscription_id``) never coalesce.
+        2. Sustained budget: the 60/min sliding window in
+           ``ChartRateLimiter.allow()`` — the single choke point that
+           records a frame; pre-checks elsewhere must use the
+           non-consuming ``would_allow()`` or nothing at all.
+        3. Burst: inside the warm-up window after (re)connect, up to
+           ``CHART_BURST_FRAMES`` extra frames go out on top of the
+           sustained budget (the 20+ subscription warm-up).
+        4. Drop, logged at warning with the frame identity — but
+           rate-limited (one warning per
+           ``CHART_DROP_LOG_INTERVAL_S``) so a sustained overload
+           cannot flood bridge.log; every drop is still counted in
+           ``server_channel_state.chart_frames_dropped``.
+        """
+        key = _chart_coalesce_key(frame)
+        if key is not None and self._outbound.replace_chart(frame, key):
+            self._chart_coalesced += 1
+            self._refresh_queue_state()
             return
-        self._outbound.put_chart(frame)
+        if self._chart is None or self._chart.rate_limiter.allow():
+            self._outbound.put_chart(frame, coalesce_key=key)
+            return
+        now = time.monotonic()
+        if self._chart_burst_remaining > 0 and now <= self._chart_burst_deadline:
+            self._chart_burst_remaining -= 1
+            self._outbound.put_chart(frame, coalesce_key=key)
+            logger.debug(
+                "[CHANNEL] chart frame budget exceeded — using connect burst allowance ({} left, §17.1.3)",
+                self._chart_burst_remaining,
+            )
+            return
+        self._record_chart_drop(frame, now)
+
+    def _record_chart_drop(self, frame: dict[str, Any], now: float | None = None) -> None:
+        """Count a budget-exhausted chart drop; warn, rate-limited."""
+        self._chart_dropped += 1
+        self._chart_dropped_since_log += 1
+        self._refresh_queue_state()
+        now = time.monotonic() if now is None else now
+        if now - self._chart_last_drop_log_at < CHART_DROP_LOG_INTERVAL_S:
+            return
+        self._chart_last_drop_log_at = now
+        dropped = self._chart_dropped_since_log
+        self._chart_dropped_since_log = 0
+        logger.warning(
+            "[CHANNEL] chart frame budget exceeded — dropping frame (§17.1.3) "
+            "(type={}, symbol={}, subscription_id={}, request_id={}; "
+            "{} dropped in the last {:.0f}s, {} total; coalesced {} so far)",
+            frame.get("type"),
+            frame.get("symbol"),
+            frame.get("subscription_id"),
+            frame.get("request_id"),
+            dropped,
+            CHART_DROP_LOG_INTERVAL_S,
+            self._chart_dropped,
+            self._chart_coalesced,
+        )
 
     async def _handle_server_message(self, raw: Any) -> None:
         try:
@@ -1342,7 +1597,13 @@ class ServerChannel:
             logger.debug("[CHANNEL] server ack for batch {}", msg.get("batch_id"))
         elif mtype == "heartbeat":
             self._last_heartbeat_reply_at = time.monotonic()
-            self._note_heartbeat_received("ws")
+            # Fix 8: measure the round-trip when (and only when) the
+            # server echoes our timing back; a bare reply yields None
+            # and last_rtt_ms stays unset (see _heartbeat_rtt_from_reply).
+            rtt_ms = self._heartbeat_rtt_from_reply(msg)
+            if rtt_ms is not None:
+                self._last_rtt_ms = rtt_ms
+            self._note_heartbeat_received("ws", rtt_ms=rtt_ms)
         elif mtype == "chart.request":
             # Latency hot spot 1 (PERFORMANCE-v14-baseline): the
             # receive loop used to AWAIT the chart fetch inline, so a

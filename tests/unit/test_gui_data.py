@@ -513,6 +513,11 @@ def test_executor_recent_records_completed_and_rejected(tmp_path, monkeypatch):
     assert recent[0]["state"] == "FAILED"
     assert recent[0]["wire_status"] == "rejected"
     assert recent[0]["error_code"] == "UnsupportedOperation"
+    # Fix 4: the failure text lives in the error object's "cause"
+    # (_error_object has no "message" key) — error_message must
+    # carry it instead of being null for a FAILED command.
+    assert recent[0]["error_message"] is not None
+    assert "UnsupportedOperation" in recent[0]["error_message"]
 
 
 def test_executor_recent_records_partially_completed_with_partial_facts(tmp_path, monkeypatch):

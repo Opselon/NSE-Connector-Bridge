@@ -94,7 +94,9 @@ def test_11_swagger_docs_served(client):
 
 
 def test_12_commands_listing(client):
-    data = client.get("/api/v1/commands", headers=auth_headers(client)).json()["data"]
+    # /commands returns the list-endpoint envelope {"commands": [...],
+    # "total": N} (was a bare array before the endpoint-fixes PR).
+    data = client.get("/api/v1/commands", headers=auth_headers(client)).json()["data"]["commands"]
     numbers = [c["number"] for c in data]
     assert numbers[:9] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
     assert all(c["mutates"] is False for c in data if c["category"] == "connection")

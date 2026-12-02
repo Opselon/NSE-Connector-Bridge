@@ -1,6 +1,6 @@
 """Management endpoints: settings, pre-flight connection checks, channel control.
 
-These sit on top of the 91-command surface — they operate the BRIDGE itself
+These sit on top of the command surface — they operate the BRIDGE itself
 (configuration, diagnostics, server-channel lifecycle), not the broker.
 """
 
@@ -414,8 +414,17 @@ async def run_connection_checks(request: Request) -> dict[str, Any]:
         add("symbol_market", f"Market data: {ctx.settings.bot_symbol}", "fail", "Driver not attached.")
 
     # 6. server channel configuration + reachability
+    # The channel connects with the RESOLVED WS URL (explicit
+    # server_url, else derived from server_base_url — see
+    # settings.resolved_server_ws_url), so the configured check must
+    # use the resolved URL too: with the default settings server_url
+    # is "" (empty = disabled) while the resolved URL is the live
+    # production endpoint, and checking server_url alone reported a
+    # connected bridge as "Not configured".
     s = ctx.settings
-    if not s.server_url or not s.server_token:
+    resolved_url = s.resolved_server_ws_url
+    server_configured = resolved_url.startswith(("ws://", "wss://")) and bool(s.server_token)
+    if not server_configured:
         add(
             "server_channel",
             "NSE server channel",
@@ -431,23 +440,24 @@ async def run_connection_checks(request: Request) -> dict[str, Any]:
                 "server_channel",
                 "NSE server channel",
                 "ok",
-                f"Connected to {s.server_url} (reconnects: {state.get('reconnects', 0)}).",
+                f"Connected to {resolved_url} (reconnects: {state.get('reconnects', 0)}).",
             )
         else:
-            reachable, err = await _probe_server(s.server_url, s.server_token)
+            reachable, err = await _probe_server(resolved_url, s.server_token)
             if reachable:
                 add(
                     "server_channel",
                     "NSE server channel",
                     "warn",
-                    f"URL reachable but the persistent channel is not connected — {err or 'reconnecting'}.",
+                    f"URL {resolved_url} reachable but the persistent channel "
+                    f"is not connected — {err or 'reconnecting'}.",
                 )
             else:
                 add(
                     "server_channel",
                     "NSE server channel",
                     "fail",
-                    f"Cannot reach {s.server_url}: {err}",
+                    f"Cannot reach {resolved_url}: {err}",
                     "Verify the URL (wss://...) and that the API key is valid on the NSE Platform site.",
                 )
 
@@ -1236,7 +1246,9 @@ async def diagnostics_report(request: Request) -> dict[str, Any]:
         "settings": {
             "server_base_url": ctx.settings.server_base_url,
             "environment": ctx.settings.environment,
-            "server_url_configured": bool(ctx.settings.server_url),
+            "server_url_configured": bool(
+                ctx.settings.resolved_server_ws_url.startswith(("ws://", "wss://")) and ctx.settings.server_token
+            ),
             "network_proxy_configured": bool(ctx.settings.network_proxy),
             "gui_mode": ctx.settings.gui_mode,
             "log_level": ctx.settings.log_level,

@@ -145,11 +145,13 @@ def order_check_send(
             last_error.append(list(err) if err else None)
         return result
 
+    t0 = time.perf_counter()
     raw = ctx.driver.run(
         job,
         op="order_check",
         context={"op": op, "symbol": request.get("symbol"), "action": request.get("action")},
     )
+    ms_check = (time.perf_counter() - t0) * 1000.0
     symbol = str(request.get("symbol") or "")
     if raw is None:
         raise BridgeError(
@@ -171,7 +173,9 @@ def order_check_send(
             details={"op": op, "symbol": symbol, "order_check": _check_result_dict(raw)},
         )
     check = _check_result_dict(raw)
-    ctx.trade_metrics.record("order_check", "done", 0.0, retcode, {"op": op, "symbol": symbol})
+    # Pre-check, not a dispatch: counted separately so one real
+    # operation is not counted twice (check retcode 0 + send 10009).
+    ctx.trade_metrics.record_precheck("order_check", ms_check, retcode, {"op": op, "symbol": symbol})
     return check
 
 
@@ -364,8 +368,9 @@ def market_order(
     def job(mt5: Any, request=request):  # bound at definition time (B023)
         return mt5.order_send(request)
 
+    t0 = time.perf_counter()
     raw = ctx.driver.run(job, op="order_send", context={"symbol": symbol, "side": side, "volume": volume})
-    ms_probe = 0.0  # metrics handled inside order_send paths below
+    ms_probe = (time.perf_counter() - t0) * 1000.0  # metrics handled inside order_send paths below
 
     if raw is None or int(_f(raw, "retcode", 0)) == TRADE_RETCODE_CONNECTION:
         # W4: a lost response or retcode 10031 does NOT prove the order
@@ -448,7 +453,7 @@ def _recover_ambiguous(ctx: BridgeContext, symbol: str, side: str, magic: int) -
     return None
 
 
-def validate_modify_sltp_geometry(
+def validate_modify_sl_tp_geometry(
     ctx: BridgeContext,
     *,
     symbol: str,
@@ -546,7 +551,7 @@ def modify_position_sltp(
     fetch + ``order_check`` above are unchanged.
 
     P2-4: before ``order_check``, the requested SL/TP run through
-    :func:`validate_modify_sltp_geometry` against the live tick for
+    :func:`validate_modify_sl_tp_geometry` against the live tick for
     the position's direction (SL below / TP above the bid on a long,
     the mirror on a short). A wrong-side modify is a hard
     ``VALIDATION`` reject on the first attempt — never retried, never
@@ -559,6 +564,9 @@ def modify_position_sltp(
     last_check: dict[str, Any] | None = None
     last_retcode: int | None = None
     for attempt in range(1, policy.max_attempts + 1):
+        # Wall time of the whole attempt (fetch + geometry +
+        # order_check + send), measured at each record site below.
+        t0_attempt = time.perf_counter()
         pos = fetch_position(ctx, ticket)
         if not _position_owns(ctx, pos):
             raise BridgeError(
@@ -568,7 +576,7 @@ def modify_position_sltp(
                 details={"ticket": ticket},
             )
         symbol = str(_f(pos, "symbol", ""))
-        reasons = validate_modify_sltp_geometry(
+        reasons = validate_modify_sl_tp_geometry(
             ctx, symbol=symbol, is_long=int(_f(pos, "type", -1)) == 0, sl=float(sl), tp=float(tp)
         )
         if reasons:
@@ -602,7 +610,11 @@ def modify_position_sltp(
             # W4: outcome unknown — stop sending; the command layer
             # reconciles against the live SL/TP before anything else.
             ctx.trade_metrics.record(
-                "modify_sltp", "unknown", 0.0, retcode, {"ticket": ticket, "uncertain": True, "attempts": attempt}
+                "modify_sl_tp",
+                "unknown",
+                (time.perf_counter() - t0_attempt) * 1000.0,
+                retcode,
+                {"ticket": ticket, "uncertain": True, "attempts": attempt},
             )
             raise _unverified(
                 "modify_sl_tp",
@@ -626,7 +638,11 @@ def modify_position_sltp(
             # request 3 times (NO_CHANGES every time) and then failed
             # the call even though the broker state was correct.
             ctx.trade_metrics.record(
-                "modify_sltp", "done", 0.0, retcode, {"ticket": ticket, "no_changes": True, "attempts": attempt}
+                "modify_sl_tp",
+                "done",
+                (time.perf_counter() - t0_attempt) * 1000.0,
+                retcode,
+                {"ticket": ticket, "no_changes": True, "attempts": attempt},
             )
             return {
                 "status": "done",
@@ -641,7 +657,13 @@ def modify_position_sltp(
                 "order_check": last_check,
             }
         if retcode == TRADE_RETCODE_DONE:
-            ctx.trade_metrics.record("modify_sltp", "done", 0.0, retcode, {"ticket": ticket, "attempts": attempt})
+            ctx.trade_metrics.record(
+                "modify_sl_tp",
+                "done",
+                (time.perf_counter() - t0_attempt) * 1000.0,
+                retcode,
+                {"ticket": ticket, "attempts": attempt},
+            )
             return {
                 "status": "done",
                 "ticket": ticket,
@@ -666,7 +688,13 @@ def modify_position_sltp(
             continue
         # Fail fast: a hard reject / repairable request can never
         # succeed by re-sending, and the retry budget is spent.
-        ctx.trade_metrics.record("modify_sltp", "rejected", 0.0, retcode, {"ticket": ticket, "attempts": attempt})
+        ctx.trade_metrics.record(
+            "modify_sl_tp",
+            "rejected",
+            (time.perf_counter() - t0_attempt) * 1000.0,
+            retcode,
+            {"ticket": ticket, "attempts": attempt},
+        )
         raise BridgeError(
             ErrorCode.TRADE_REJECTED,
             f"SL/TP modification failed for #{ticket} after {attempt} attempt(s): {translate_retcode(retcode or 0)}",
@@ -837,6 +865,10 @@ def close_position(
     # runs fresh on the exact request every attempt.
     carried_pos: Any = None
     for attempt in range(1, policy.max_attempts + 1):
+        # Wall time of the whole attempt (fetch + order_check +
+        # send + any reconciliation), measured at each record
+        # site below.
+        t0_attempt = time.perf_counter()
         if carried_pos is not None:
             pos_raw = carried_pos
             carried_pos = None
@@ -906,11 +938,19 @@ def close_position(
                 outcome_uncertain["order_check"] = last_check
                 outcome_uncertain["attempts"] = attempt
                 ctx.trade_metrics.record(
-                    "close_position", "done", 0.0, retcode, {"ticket": ticket, "reconciled": True, "attempts": attempt}
+                    "close_position",
+                    "done",
+                    (time.perf_counter() - t0_attempt) * 1000.0,
+                    retcode,
+                    {"ticket": ticket, "reconciled": True, "attempts": attempt},
                 )
                 return outcome_uncertain
             ctx.trade_metrics.record(
-                "close_position", "unknown", 0.0, retcode, {"ticket": ticket, "uncertain": True, "attempts": attempt}
+                "close_position",
+                "unknown",
+                (time.perf_counter() - t0_attempt) * 1000.0,
+                retcode,
+                {"ticket": ticket, "uncertain": True, "attempts": attempt},
             )
             raise _unverified(
                 "close_position",
@@ -974,7 +1014,13 @@ def close_position(
                     payload["partial"] = True
                     payload["remaining_volume"] = None
                     payload["reconciled"] = False
-            ctx.trade_metrics.record("close_position", outcome, 0.0, retcode, {"ticket": ticket, "attempts": attempt})
+            ctx.trade_metrics.record(
+                "close_position",
+                outcome,
+                (time.perf_counter() - t0_attempt) * 1000.0,
+                retcode,
+                {"ticket": ticket, "attempts": attempt},
+            )
             return payload
         if retcode == TRADE_RETCODE_POSITION_CLOSED:
             # Idempotent success — but only after the live book proves
@@ -989,7 +1035,7 @@ def close_position(
                     ctx.trade_metrics.record(
                         "close_position",
                         "done",
-                        0.0,
+                        (time.perf_counter() - t0_attempt) * 1000.0,
                         retcode,
                         {"ticket": ticket, "already_closed": True, "attempts": attempt},
                     )
@@ -1030,7 +1076,7 @@ def close_position(
                     ctx.trade_metrics.record(
                         "close_position",
                         "done",
-                        0.0,
+                        (time.perf_counter() - t0_attempt) * 1000.0,
                         retcode,
                         {"ticket": ticket, "recovered": True, "attempts": attempt},
                     )
@@ -1062,7 +1108,13 @@ def close_position(
             continue
         # Fail fast: a hard reject / repairable request can never
         # succeed by re-sending, and the retry budget is spent.
-        ctx.trade_metrics.record("close_position", "rejected", 0.0, retcode, {"ticket": ticket, "attempts": attempt})
+        ctx.trade_metrics.record(
+            "close_position",
+            "rejected",
+            (time.perf_counter() - t0_attempt) * 1000.0,
+            retcode,
+            {"ticket": ticket, "attempts": attempt},
+        )
         raise BridgeError(
             ErrorCode.TRADE_REJECTED,
             f"Close failed for #{ticket} after {attempt} attempt(s): {translate_retcode(retcode or 0)}",
@@ -1159,7 +1211,9 @@ def close_position_by(ctx: BridgeContext, ticket: int, ticket_by: int) -> dict[s
             }
         )
 
+    t0 = time.perf_counter()
     raw = ctx.driver.run(job, op="order_send_close_by", context={"ticket": ticket, "ticket_by": ticket_by})
+    ms_send = (time.perf_counter() - t0) * 1000.0
     if raw is None:
         raise BridgeError(
             ErrorCode.TRADE_UNVERIFIED,
@@ -1168,7 +1222,7 @@ def close_position_by(ctx: BridgeContext, ticket: int, ticket_by: int) -> dict[s
         )
     retcode = int(_f(raw, "retcode", 0))
     if retcode != TRADE_RETCODE_DONE:
-        ctx.trade_metrics.record("close_position_by", "rejected", 0.0, retcode, {"ticket": ticket})
+        ctx.trade_metrics.record("close_position_by", "rejected", ms_send, retcode, {"ticket": ticket})
         raise reject(raw, "close_position_by", symbol)
     # Verify the resulting state: the smaller position must be gone; the
     # larger remains only with the volume difference (gone when equal).
@@ -1200,7 +1254,11 @@ def close_position_by(ctx: BridgeContext, ticket: int, ticket_by: int) -> dict[s
                 f"(expected {remaining_volume}) — reconcile broker state before retrying.",
                 details={"ticket": ticket, "ticket_by": ticket_by, "remaining_volume": remaining_now},
             )
-    ctx.trade_metrics.record("close_position_by", "done", 0.0, retcode, {"ticket": ticket})
+    # Measured at record time: includes the post-send live-book
+    # verification above, i.e. the full close-by wall time.
+    ctx.trade_metrics.record(
+        "close_position_by", "done", (time.perf_counter() - t0) * 1000.0, retcode, {"ticket": ticket}
+    )
     return {
         "status": "done",
         "ticket": ticket,

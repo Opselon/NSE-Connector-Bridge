@@ -266,7 +266,7 @@ def test_executor_rejected_command_never_executes(monkeypatch):
 
 
 @pytest.mark.unit
-def test_executor_modify_sltp_fills_missing_values_from_position(monkeypatch):
+def test_executor_modify_sl_tp_fills_missing_values_from_position(monkeypatch):
     ctx = _ctx()
     seen: dict[str, object] = {}
 
