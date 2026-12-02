@@ -128,7 +128,7 @@ async def test_channel_connects_only_after_registered(mock_server):
     try:
         await _wait_until(lambda: manager.state == "registered", what="REGISTERED")
         await _wait_until(
-            lambda: mock_server.state.ws_connections >= 1,
+            lambda: mock_server.state.ws_connections >= 1 and ctx.server_channel_state["connected"] is True,
             what="WS connection after enrolment",
         )
         assert ctx.server_channel_state["connected"] is True
