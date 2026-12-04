@@ -3,6 +3,9 @@
 # MetaTrader5 ships Windows-only wheels, so it is installed on Windows
 # only (sys_platform marker); the Linux CI job never needs it.
 fastapi==0.163.2
+# opentelemetry-api 1.46.0 changed _logs.get_logger() and broke fastapi 0.163.2
+# (TypeError in fastapi.telemetry._asgi); pin the last compatible 1.45.x build.
+opentelemetry-api==1.45.3
 uvicorn[standard]==0.54.0
 pydantic==2.14.3
 pydantic-settings==2.16.3
