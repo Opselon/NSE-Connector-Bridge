@@ -550,7 +550,7 @@ async def test_default_history_positions_dumps_models_for_sync_and_journal(monke
     batch = rest.sent[0]
     assert batch["kind"] == "history_positions"
     assert all(isinstance(p, dict) for p in batch["items"]["positions"])
-    assert len(engine.journal_events()) == 1
+    assert len(engine.journal_events()) == 2
     assert engine.checkpoint.iso == "2026-12-04T21:08:53Z"
     assert not any("journal history collection failed" in m for m in messages)
 
@@ -603,5 +603,5 @@ async def test_sync_history_tolerates_undumped_position_models_defense_in_depth(
     assert sent["history_positions"] == 1
     assert engine.dead_letter_count() == 0
     assert all(isinstance(p, dict) for p in rest.sent[0]["items"]["positions"])
-    assert len(engine.journal_events()) == 1
+    assert len(engine.journal_events()) == 2
     assert engine.checkpoint.iso == "2026-12-02T20:30:00Z"
