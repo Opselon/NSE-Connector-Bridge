@@ -467,3 +467,141 @@ def test_manifest_only_truthful_fields():
 @pytest.mark.unit
 def test_manifest_hash_deterministic():
     assert manifest_hash() == manifest_hash()
+
+
+@pytest.mark.unit
+async def test_default_history_positions_dumps_models_for_sync_and_journal(monkeypatch):
+    """_default_history_positions must dump HistoryPositionSummary models to
+    dicts so RestClient JSON serialization and JournalCollector never fail
+    with TypeError / AttributeError (including open-only close_time_utc=None)."""
+    import json
+    from types import SimpleNamespace
+
+    from nse_bridge.engine import orders as orders_mod
+    from nse_bridge.engine.orders import HistoryPositionSummary
+    from nse_bridge.journal.collector import JournalCollector
+
+    sample_models = [
+        HistoryPositionSummary(
+            position_id=153015695958,
+            symbol="EURUSD",
+            volume_in=0.02,
+            volume_out=0.01,
+            profit=-0.04,
+            commission=0.0,
+            swap=0.0,
+            fee=0.0,
+            open_time_utc="2026-12-04T21:04:34+00:00",
+            close_time_utc="2026-12-04T21:05:52+00:00",
+            direction="buy",
+        ),
+        HistoryPositionSummary(
+            position_id=153015697213,
+            symbol="USDJPY",
+            volume_in=9.5,
+            volume_out=0.0,
+            profit=0.0,
+            commission=0.0,
+            swap=0.0,
+            fee=0.0,
+            open_time_utc="2026-12-04T21:08:53+00:00",
+            close_time_utc=None,
+            direction="buy",
+        ),
+    ]
+    monkeypatch.setattr(
+        orders_mod,
+        "get_trading_history_positions",
+        lambda _ctx, _req: {"count": len(sample_models), "positions": sample_models},
+    )
+
+    class _JsonStrictRest(FakeRest):
+        async def send_batch(self, batch: dict[str, Any]) -> SyncAck:
+            json.dumps(batch, allow_nan=False)
+            return await super().send_batch(batch)
+
+    rest = _JsonStrictRest()
+    ctx = SimpleNamespace(settings=SimpleNamespace(broker_utc_offset_minutes=0))
+    journal = JournalCollector()
+
+    async def _empty_orders(_a: datetime, _b: datetime) -> dict[str, Any]:
+        return {"orders": [], "deals": []}
+
+    async def _sleep(_delay: float) -> None:
+        return None
+
+    messages: list[str] = []
+    handler_id = logger.add(lambda m: messages.append(str(m)), level="WARNING", format="{message}")
+    try:
+        engine = SyncEngine(
+            rest,
+            ctx,
+            sleep=_sleep,
+            history_orders=_empty_orders,
+            journal=journal,
+        )
+        sent = await engine.sync_history()
+    finally:
+        logger.remove(handler_id)
+
+    assert sent == {"history_orders": 0, "history_positions": 1}
+    assert engine.dead_letter_count() == 0
+    assert len(rest.sent) == 1
+    batch = rest.sent[0]
+    assert batch["kind"] == "history_positions"
+    assert all(isinstance(p, dict) for p in batch["items"]["positions"])
+    assert len(engine.journal_events()) == 1
+    assert engine.checkpoint.iso == "2026-12-04T21:08:53Z"
+    assert not any("journal history collection failed" in m for m in messages)
+
+
+@pytest.mark.unit
+async def test_sync_history_tolerates_undumped_position_models_defense_in_depth():
+    """Defense in depth: even if a custom provider returns raw Pydantic models,
+    _history_pages, _journal_collect_history and checkpoint advance normalize them."""
+    import json
+
+    from nse_bridge.engine.orders import HistoryPositionSummary
+    from nse_bridge.journal.collector import JournalCollector
+
+    raw_models = [
+        HistoryPositionSummary(
+            position_id=99001,
+            symbol="XAUUSD",
+            volume_in=0.29,
+            volume_out=0.29,
+            profit=620.31,
+            open_time_utc="2026-12-02T16:53:23+00:00",
+            close_time_utc="2026-12-02T20:13:44+00:00",
+            direction="buy",
+        ),
+        HistoryPositionSummary(
+            position_id=99002,
+            symbol="EURUSD",
+            volume_in=0.01,
+            volume_out=0.0,
+            profit=0.0,
+            open_time_utc="2026-12-02T20:30:00+00:00",
+            close_time_utc=None,
+            direction="buy",
+        ),
+    ]
+
+    class _JsonStrictRest(FakeRest):
+        async def send_batch(self, batch: dict[str, Any]) -> SyncAck:
+            json.dumps(batch, allow_nan=False)
+            return await super().send_batch(batch)
+
+    rest = _JsonStrictRest()
+    engine = _engine(
+        rest,
+        history_orders=lambda _a, _b: __import__("asyncio").sleep(0, result={"orders": [], "deals": []}),
+        history_positions=lambda _a, _b: __import__("asyncio").sleep(0, result={"positions": raw_models}),
+        journal=JournalCollector(),
+    )
+    sent = await engine.sync_history()
+    assert sent["history_positions"] == 1
+    assert engine.dead_letter_count() == 0
+    assert all(isinstance(p, dict) for p in rest.sent[0]["items"]["positions"])
+    assert len(engine.journal_events()) == 1
+    assert engine.checkpoint.iso == "2026-12-02T20:30:00Z"

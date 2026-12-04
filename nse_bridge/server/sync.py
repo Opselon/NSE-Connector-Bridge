@@ -188,7 +188,16 @@ _BROKER_TIME_KEYS = (
     "time_setup_utc",
     "open_time",
     "close_time",
+    "open_time_utc",
+    "close_time_utc",
 )
+
+
+def _as_plain_dict(item: Any) -> dict[str, Any]:
+    """Normalize a Pydantic model or mapping to a plain JSON-safe dict."""
+    if hasattr(item, "model_dump"):
+        return dict(item.model_dump())
+    return dict(item)
 
 
 def parse_broker_time(value: Any, offset_minutes: int = 0) -> datetime | None:
@@ -305,6 +314,8 @@ class SyncCheckpoint:
         stack = [items]
         while stack:
             node = stack.pop()
+            if hasattr(node, "model_dump"):
+                node = node.model_dump()
             if isinstance(node, dict):
                 for key, value in node.items():
                     if key in _BROKER_TIME_KEYS:
@@ -668,11 +679,12 @@ class SyncEngine:
                     failed += 1
                     self._attempts[batch_id] = self._attempts.get(batch_id, 0) + 1
                     attempts = self._attempts[batch_id]
-                    logger.warning(
-                        "[SYNC] batch {} (kind {}) failed unexpectedly: {} (attempt {}/{}) — keeping {} queued",
+                    logger.opt(exception=exc).warning(
+                        "[SYNC] batch {} (kind {}) failed unexpectedly: {}: {} (attempt {}/{}) — keeping {} queued",
                         batch_id,
                         batch["kind"],
                         type(exc).__name__,
+                        exc,
                         attempts,
                         SYNC_MAX_ATTEMPTS,
                         self.pending_count(),
@@ -866,19 +878,23 @@ class SyncEngine:
         try:
             if kind == "history_orders":
                 self.journal.collect_from_history(
-                    orders=list(items.get("orders", [])),
-                    deals=list(items.get("deals", [])),
+                    orders=[_as_plain_dict(o) for o in items.get("orders", [])],
+                    deals=[_as_plain_dict(d) for d in items.get("deals", [])],
                     from_dt=from_dt,
                     to_dt=to_dt,
                 )
             else:
                 self.journal.collect_from_history(
-                    closed_positions=list(items.get("positions", [])),
+                    closed_positions=[_as_plain_dict(p) for p in items.get("positions", [])],
                     from_dt=from_dt,
                     to_dt=to_dt,
                 )
         except Exception as exc:  # noqa: BLE001 — journaling must never break sync
-            logger.warning("[SYNC] journal history collection failed: {}", type(exc).__name__)
+            logger.opt(exception=exc).warning(
+                "[SYNC] journal history collection failed: {}: {}",
+                type(exc).__name__,
+                exc,
+            )
 
     def journal_events(self) -> list[dict[str, Any]]:
         """Current journal events as stable dicts (Phase C4 GUI input)."""
@@ -1069,7 +1085,11 @@ class SyncEngine:
                 to_utc=to_dt.isoformat().replace("+00:00", "Z"),
             ),
         )
-        return {"positions": result.get("positions", [])}
+        # get_trading_history_positions returns HistoryPositionSummary Pydantic
+        # models (FastAPI serializes them at HTTP boundary); dump to plain dicts
+        # here to match _default_history_orders before sync batching & journaling.
+        positions = [_as_plain_dict(pos) for pos in result.get("positions", [])]
+        return {"positions": positions}
 
 
 def _primary_records(kind: str, items: dict[str, Any]) -> list[Any]:
@@ -1093,7 +1113,7 @@ def _history_pages(kind: str, items: dict[str, Any], page_size: int) -> list[dic
     if kind == "history_orders":
         pages: list[dict[str, Any]] = []
         for key in ("orders", "deals"):
-            for chunk in chunk_items(list(items.get(key, [])), page_size):
+            for chunk in chunk_items([_as_plain_dict(x) for x in items.get(key, [])], page_size):
                 page: dict[str, Any] = {"orders": [], "deals": []}
                 page[key] = chunk
                 page["balance_operations"] = (
@@ -1108,5 +1128,5 @@ def _history_pages(kind: str, items: dict[str, Any], page_size: int) -> list[dic
         return pages
     return [
         {"positions": chunk, "provenance": label_closed_position()}
-        for chunk in chunk_items(list(items.get("positions", [])), page_size)
+        for chunk in chunk_items([_as_plain_dict(x) for x in items.get("positions", [])], page_size)
     ]
