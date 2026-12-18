@@ -205,8 +205,12 @@ or `None` when unparseable).
   exact broker name (`GOLD#`, `XAUUSDm`, …) for every MT5 call.
   Outbound frames keep `symbol` = the requested canonical symbol
   verbatim (wire compatibility) and carry the resolved name in the
-  additive optional `broker_symbol` field. Ambiguous/unknown →
-  `symbol_not_found` with candidate names, no fetch attempted. An
+  additive optional `broker_symbol` field. Ambiguous →
+  `symbol_not_found` with candidate names, no fetch attempted. A
+  bare name absent from the inventory is probed verbatim through
+  the Market-Watch prerequisite (hidden-symbol caveat — MT5
+  `symbol_info` is definitive and answers `symbol_not_found` when
+  the name truly does not exist, before any candle fetch). An
   optional `expected_contract_size` frame field is a hard
   discriminator; without it, the canonical contract-size preference
   (XAUUSD = 100, major FX = 100000) applies as `preferred` above.

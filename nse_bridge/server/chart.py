@@ -75,9 +75,14 @@ Rules:
   drops ticks whose symbol differs from the subscription symbol);
   the resolved name travels only in the additive, optional
   ``broker_symbol`` field, which older servers ignore. Ambiguous
-  or unknown symbols fail closed with ``symbol_not_found`` (the
-  existing code the server special-cases) and candidate names in
-  ``error_message`` — never a guess. An optional
+  symbols fail closed with ``symbol_not_found`` (the existing code
+  the server special-cases) and candidate names in
+  ``error_message`` — never a guess. A symbol absent from the
+  inventory is probed verbatim through the Market-Watch
+  prerequisite (``symbols_get()`` may omit exact broker names the
+  terminal still serves; MT5 ``symbol_info`` is definitive and
+  answers ``symbol_not_found`` when the name truly does not exist).
+  An optional
   ``expected_contract_size`` in the request/subscribe frame is a
   hard disambiguation requirement; without it, a canonical
   contract-size preference (XAUUSD = 100, major FX = 100000)
@@ -449,16 +454,26 @@ class ChartService:
     def _resolve_broker_symbol(self, symbol: str, expected_contract_size: float | None) -> str:
         """Resolve a requested symbol to the exact broker symbol.
 
-        Fail-closed: ambiguous, unknown, or inventory-unavailable all
-        raise :class:`ChartError` ``symbol_not_found`` (the existing
-        code the server special-cases) with a readable reason and,
-        when ambiguous, the candidate names — never a guess and never
-        a verbatim fetch of a name the inventory says is not the
-        instrument. An explicit ``expected_contract_size`` is a hard
-        requirement; without one, the canonical contract-size
-        preference disambiguates several candidates only when exactly
-        one matches, and a sole candidate (e.g. mini gold) is always
-        accepted — see ``SymbolResolver.resolve(preferred=...)``.
+        Fail-closed on ambiguity: several candidates that neither an
+        explicit ``expected_contract_size`` (hard requirement) nor
+        the canonical contract-size preference (soft, chart-only;
+        a sole candidate such as mini gold is always accepted — see
+        ``SymbolResolver.resolve(preferred=...)``) can separate raise
+        :class:`ChartError` ``symbol_not_found`` (the existing code
+        the server special-cases) with candidate names in the
+        message, and no fetch is attempted with a guessed name.
+
+        Not-found is different: ``symbols_get()`` may omit exact
+        broker names the terminal still serves (hidden-symbol
+        caveat), so a bare requested name absent from the inventory
+        — or an unavailable inventory — is returned verbatim for the
+        Market-Watch prerequisite to probe with MT5
+        ``symbol_info``, which is definitive: a truly unknown name
+        still answers ``symbol_not_found`` before any candle fetch,
+        and a hidden exact name is served. Slash canonical IDs are
+        never exact broker names, so they are not probed; an
+        explicit ``expected_contract_size`` is likewise strict (its
+        contract size cannot be verified against an omitted symbol).
         """
         if self.symbol_resolver is None:
             return symbol
@@ -470,7 +485,14 @@ class ChartService:
                 preferred = {"contract_size": preferred_size}
         try:
             result = self.symbol_resolver.resolve(symbol, expected=expected, preferred=preferred)
-        except Exception as exc:  # inventory unavailable == unresolvable here
+        except Exception as exc:  # broker symbol list unavailable
+            if expected is None and "/" not in symbol:
+                logger.warning(
+                    "[CHART] symbol list unavailable resolving {} ({}) — probing verbatim via Market Watch",
+                    symbol,
+                    type(exc).__name__,
+                )
+                return symbol
             logger.warning("[CHART] symbol resolution failed for {}: {}", symbol, type(exc).__name__)
             raise ChartError(
                 ChartErrorCode.SYMBOL_NOT_FOUND,
@@ -479,6 +501,14 @@ class ChartService:
         status = getattr(result.status, "value", str(result.status))
         if status == "resolved" and result.exact_symbol:
             return str(result.exact_symbol)
+        if status == "not_found" and expected is None and "/" not in symbol:
+            # Hidden-symbol caveat: probe the exact requested name
+            # through ensure_market_watch (MT5 symbol_info decides).
+            logger.warning(
+                "[CHART] symbol {} absent from broker inventory — probing verbatim via Market Watch",
+                symbol,
+            )
+            return symbol
         candidates = [str(c.name) for c in result.candidates]
         message = f"symbol {symbol!r} could not be resolved on this broker/terminal: {result.reason}"
         if candidates:
@@ -615,9 +645,13 @@ class ChartService:
         The requested symbol is resolved to the exact broker name
         ONCE here and stored on the subscription; every poll then
         fetches the broker name while frames echo the requested
-        symbol. An ambiguous/unknown symbol is refused immediately
-        with ``symbol_not_found`` — no subscription is registered
-        and no fetch is attempted. Synchronous and possibly blocking
+        symbol. An ambiguous symbol is refused immediately with
+        ``symbol_not_found`` — no subscription is registered and no
+        fetch is attempted. A name absent from the inventory is
+        stored verbatim and probed by the first poll's Market-Watch
+        prerequisite (hidden-symbol caveat; MT5 ``symbol_info``
+        decides, answering ``symbol_not_found`` when truly absent).
+        Synchronous and possibly blocking
         on a cold inventory snapshot: callers on an event loop must
         run this in a threadpool.
         """

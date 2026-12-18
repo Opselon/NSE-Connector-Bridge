@@ -376,13 +376,18 @@ class _FakeSymbolSource:
         return True
 
 
-def _alias_service(*rows):
+def _alias_service(*rows, mt5_known=None):
     """ChartService with a REAL resolver over a fake inventory.
 
     Records every symbol the fetchers/Market-Watch prerequisite were
     called with — MT5 must only ever see the exact broker name.
+    ``ensure_market_watch`` simulates MT5 ``symbol_info``: it raises
+    ``symbol_not_found`` for names the terminal does not know
+    (``mt5_known``, defaulting to the inventory row names; pass a
+    superset to model hidden symbols ``symbols_get()`` omits).
     """
     calls = {"ensure": [], "candles": [], "ticks": []}
+    known = {row.name for row in rows} if mt5_known is None else set(mt5_known)
 
     def fetch_candles(symbol, timeframe, count, from_, to):
         calls["candles"].append(symbol)
@@ -394,6 +399,11 @@ def _alias_service(*rows):
 
     def ensure_market_watch(symbol):
         calls["ensure"].append(symbol)
+        if symbol not in known:
+            raise ChartError(
+                ChartErrorCode.SYMBOL_NOT_FOUND,
+                f"symbol {symbol!r} does not exist on this broker/terminal",
+            )
 
     service = ChartService(
         fetch_candles=fetch_candles,
@@ -568,7 +578,7 @@ def test_chart_expected_contract_size_disambiguates_and_is_hard():
 
 
 @pytest.mark.unit
-def test_chart_not_found_symbol_readable_error_no_fetch():
+def test_chart_not_found_symbol_readable_error_no_candle_fetch():
     service = _alias_service(_broker_row("EURUSD", base="EUR", quote="USD", contract_size=100000.0))
     frames = service.handle_request(
         {
@@ -582,8 +592,47 @@ def test_chart_not_found_symbol_readable_error_no_fetch():
     assert frames[0]["status"] == "error"
     assert frames[0]["error_code"] == "symbol_not_found"
     assert frames[0]["symbol"] == "XAUUSD"
-    assert "XAU/USD" in frames[0]["error_message"]
-    assert service._alias_calls == {"ensure": [], "candles": [], "ticks": []}
+    assert "does not exist" in frames[0]["error_message"]
+    # The verbatim name is probed once via Market Watch (hidden-symbol
+    # caveat); MT5 symbol_info refuses it, so no candle/tick fetch.
+    assert service._alias_calls == {"ensure": ["XAUUSD"], "candles": [], "ticks": []}
+
+
+@pytest.mark.unit
+def test_chart_hidden_exact_broker_name_absent_from_inventory_is_served():
+    # symbols_get() omits GOLD# but MT5 symbol_info knows it: the
+    # exact requested name must be probed, not rejected sight unseen.
+    service = _alias_service(
+        _broker_row("EURUSD", base="EUR", quote="USD", contract_size=100000.0),
+        mt5_known={"EURUSD", "GOLD#"},
+    )
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "GOLD#",
+            "timeframe": "M5",
+            "count": 3,
+        }
+    )
+    assert service._alias_calls["ensure"] == ["GOLD#"]
+    assert service._alias_calls["candles"] == ["GOLD#"]
+    assert frames[0]["status"] == "ok"
+    assert frames[0]["symbol"] == "GOLD#"
+    assert frames[0]["broker_symbol"] == "GOLD#"
+    # Same for a hidden bare canonical/exact name, via subscribe+poll
+    # storage: subscription registers with the verbatim broker name.
+    service2 = _alias_service(mt5_known={"EURUSD"})
+    error = service2.handle_subscribe(
+        {
+            "type": "chart.subscribe",
+            "subscription_id": "sub-hidden",
+            "symbol": "EURUSD",
+            "timeframe": "M15",
+        }
+    )
+    assert error is None
+    assert service2._subscriptions["sub-hidden"].broker_symbol == "EURUSD"
 
 
 @pytest.mark.unit
