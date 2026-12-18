@@ -154,7 +154,7 @@ if result.status is ResolutionStatus.RESOLVED:
 
 | Method | Contract |
 |---|---|
-| `resolve(canonical_id, expected=None) -> ResolutionResult` | §5 rules below |
+| `resolve(canonical_id, expected=None, preferred=None) -> ResolutionResult` | §5 rules below |
 | `candidates(canonical_id) -> list[SymbolMetadata]` | all candidates, with full metadata — the comparison basis |
 | `refresh()` | re-read the broker symbol list and rebuild the index now |
 | `invalidate()` | drop the cached snapshot WITHOUT an MT5 call; the next read re-loads |
@@ -187,8 +187,36 @@ or `None` when unparseable).
    decide.
 6. Two candidates that are indistinguishable on all available
    metadata are `ambiguous` even WITH `expected` metadata: there is
-   nothing left to distinguish them with.
-7. No candidates → `not_found`.
+   nothing left to distinguish them with. `expected` is a hard
+   requirement — a sole non-matching candidate is `ambiguous`.
+7. `preferred` metadata is the soft, chart-data-only counterpart:
+   with several candidates it resolves iff exactly one matches; a
+   sole candidate resolves whatever its metadata (a broker whose
+   only gold is a 10 oz mini still serves candles); zero or several
+   preference matches stay `ambiguous`. Order/GUI callers never pass
+   `preferred`. When both are supplied, `expected` wins.
+8. No candidates → `not_found`.
+
+### Where resolution runs
+
+* **Chart path** (`chart.request` / `chart.subscribe`): the server
+  sends bare canonical symbols (`XAUUSD`) and stores no inventory,
+  so the Bridge resolves once per request/subscription and uses the
+  exact broker name (`GOLD#`, `XAUUSDm`, …) for every MT5 call.
+  Outbound frames keep `symbol` = the requested canonical symbol
+  verbatim (wire compatibility) and carry the resolved name in the
+  additive optional `broker_symbol` field. Ambiguous/unknown →
+  `symbol_not_found` with candidate names, no fetch attempted. An
+  optional `expected_contract_size` frame field is a hard
+  discriminator; without it, the canonical contract-size preference
+  (XAUUSD = 100, major FX = 100000) applies as `preferred` above.
+* **Order path**: `BASE/QUOTE` and bare 6-letter canonical symbols
+  resolve (verbatim inventory match wins); ambiguous rejects with
+  candidates and no contract-size preference is ever guessed for a
+  trade. A bare symbol absent from the inventory passes through
+  verbatim (hidden-symbol caveat — MT5's `symbol_info` /
+  `order_check` is the definitive error), while slash canonicals
+  and any input carrying `expected_contract_size` are strict.
 
 Ambiguity comparison uses the distinguishing signature
 (`SymbolMetadata.distinguishing_signature`): contract size, tick

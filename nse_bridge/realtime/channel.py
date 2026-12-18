@@ -114,7 +114,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .. import BRIDGE_VERSION
 from ..config import validate_server_url
-from ..engine.common import BridgeContext
+from ..engine.common import BridgeContext, get_symbol_resolver
 from ..mt5.driver import MT5_PRIORITY_BACKGROUND, mt5_priority_scope
 from ..reliability import DurableResultQueue, DurableResultStore
 from ..reliability.self_healing import HealingContext, Scenario
@@ -869,6 +869,10 @@ class ServerChannel:
                 fetch_candles=fetch_candles,
                 fetch_ticks=fetch_ticks,
                 ensure_market_watch=ensure_market_watch,
+                # Canonical → broker resolution for chart frames
+                # (server sends XAUUSD, broker may call it GOLD#).
+                # Shared with the order path: one cached inventory.
+                symbol_resolver=get_symbol_resolver(self.ctx),
             )
         if self._executor is None:
             rest = self._rest
@@ -1489,10 +1493,13 @@ class ServerChannel:
         limiter = self._chart.rate_limiter
         if limiter.used >= max(1, limiter.limit - 10):
             return
+        # MT5 sees the exact broker name resolved at subscribe time;
+        # frames keep echoing the requested (canonical) symbol.
+        broker_symbol = getattr(sub, "broker_symbol", "") or sub.symbol
         try:
             candles = await run_in_threadpool(
                 self._chart._fetch_with_prerequisite,
-                sub.symbol,
+                broker_symbol,
                 sub.timeframe,
                 100,
                 None,
@@ -1506,6 +1513,7 @@ class ServerChannel:
                 timeframe=sub.timeframe,
                 code=exc.code,
                 message=exc.message,
+                broker_symbol=broker_symbol,
             )
             self._enqueue_chart(frame)
             return
@@ -1527,11 +1535,12 @@ class ServerChannel:
             timeframe=sub.timeframe,
             candles=delta,
             broker_time=delta[-1]["time"],
+            broker_symbol=broker_symbol,
         )
         self._enqueue_chart(data)
         if sub.include_ticks and self._chart.fetch_ticks is not None:
             try:
-                ticks = await run_in_threadpool(self._chart.fetch_ticks, sub.symbol, 100, None, None)
+                ticks = await run_in_threadpool(self._chart.fetch_ticks, broker_symbol, 100, None, None)
             except ChartError:
                 return
             if ticks:
@@ -1542,6 +1551,7 @@ class ServerChannel:
                         symbol=sub.symbol,
                         ticks=ticks,
                         broker_time=ticks[-1]["time_ms"],
+                        broker_symbol=broker_symbol,
                     )
                 )
 
@@ -1660,7 +1670,11 @@ class ServerChannel:
             task.add_done_callback(self._chart_request_tasks.discard)
         elif mtype == "chart.subscribe":
             if self._chart is not None:
-                error_frame = self._chart.handle_subscribe(msg)
+                # Resolution may block on a cold inventory snapshot
+                # (symbols_get) — run it in the threadpool so the
+                # event loop (heartbeat/send) never stalls. Awaited
+                # inline to preserve subscribe/unsubscribe ordering.
+                error_frame = await run_in_threadpool(self._chart.handle_subscribe, msg)
                 if error_frame is not None:
                     self._enqueue_chart(error_frame)
         elif mtype == "chart.unsubscribe":

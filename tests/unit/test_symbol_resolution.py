@@ -17,6 +17,7 @@ from nse_bridge.config import BridgeSettings
 from nse_bridge.mt5.driver import Mt5Driver
 from nse_bridge.symbols.canonical import (
     broker_name_matches,
+    canonical_preferred_contract_size,
     normalize_broker_name,
     normalize_canonical_id,
     parse_canonical_id,
@@ -587,3 +588,74 @@ def test_driver_symbol_accessors(tmp_path):
         assert fake.calls.count("symbols_get") == 1
     finally:
         driver.disconnect()
+
+
+# ----------------------------------------------------------------------
+# resolver — preferred metadata (chart-data soft disambiguation)
+# ----------------------------------------------------------------------
+def test_resolve_preferred_disambiguates_multiple_candidates():
+    resolver, _ = _resolver(
+        _row("XAUUSD.a", currency_base="XAU", currency_profit="USD", trade_contract_size=100.0),
+        _row("XAUUSDm", currency_base="XAU", currency_profit="USD", trade_contract_size=10.0),
+    )
+    result = resolver.resolve("XAUUSD", preferred={"contract_size": 100.0})
+    assert result.status is ResolutionStatus.RESOLVED
+    assert result.exact_symbol == "XAUUSD.a"
+
+
+def test_resolve_preferred_never_rejects_sole_mini_candidate():
+    # A broker whose ONLY gold is a 10 oz mini must still resolve for
+    # chart data — the canonical preference is not a hard requirement.
+    resolver, _ = _resolver(
+        _row("GOLD#", currency_base="XAU", currency_profit="USD", trade_contract_size=10.0),
+    )
+    result = resolver.resolve("XAUUSD", preferred={"contract_size": 100.0})
+    assert result.status is ResolutionStatus.RESOLVED
+    assert result.exact_symbol == "GOLD#"
+    # ...while the same value as hard ``expected`` DOES reject it.
+    strict = resolver.resolve("XAUUSD", expected={"contract_size": 100.0})
+    assert strict.status is ResolutionStatus.AMBIGUOUS
+    assert strict.exact_symbol is None
+
+
+def test_resolve_preferred_zero_or_multiple_matches_stays_ambiguous():
+    resolver, _ = _resolver(
+        _row("XAUUSD.a", currency_base="XAU", currency_profit="USD", trade_contract_size=100.0),
+        _row("XAUUSDm", currency_base="XAU", currency_profit="USD", trade_contract_size=100.0),
+    )
+    # Both match the preference: still ambiguous, full candidate list.
+    both = resolver.resolve("XAUUSD", preferred={"contract_size": 100.0})
+    assert both.status is ResolutionStatus.AMBIGUOUS
+    assert {c.name for c in both.candidates} == {"XAUUSD.a", "XAUUSDm"}
+    # Neither matches: ambiguous, never a guess.
+    neither = resolver.resolve("XAUUSD", preferred={"contract_size": 10.0})
+    assert neither.status is ResolutionStatus.AMBIGUOUS
+    assert len(neither.candidates) == 2
+
+
+def test_resolve_preferred_unknown_key_raises_and_expected_wins():
+    resolver, _ = _resolver(
+        _row("XAUUSD.a", currency_base="XAU", currency_profit="USD", trade_contract_size=100.0),
+        _row("XAUUSDm", currency_base="XAU", currency_profit="USD", trade_contract_size=10.0),
+    )
+    with pytest.raises(ValueError, match="unknown SymbolMetadata field"):
+        resolver.resolve("XAUUSD", preferred={"contractsize": 100.0})
+    # expected (hard) takes precedence over preferred (soft).
+    result = resolver.resolve("XAUUSD", expected={"contract_size": 10.0}, preferred={"contract_size": 100.0})
+    assert result.status is ResolutionStatus.RESOLVED
+    assert result.exact_symbol == "XAUUSDm"
+
+
+def test_canonical_preferred_contract_size_known_standards_only():
+    assert canonical_preferred_contract_size("XAUUSD") == 100.0
+    assert canonical_preferred_contract_size("XAU/USD") == 100.0
+    assert canonical_preferred_contract_size("EURUSD") == 100_000.0
+    assert canonical_preferred_contract_size("USDJPY") == 100_000.0
+    assert canonical_preferred_contract_size("GBP/JPY") == 100_000.0
+    # No invented preference outside the stated standards.
+    assert canonical_preferred_contract_size("XAGUSD") is None
+    assert canonical_preferred_contract_size("BTCUSD") is None
+    assert canonical_preferred_contract_size("US30") is None
+    assert canonical_preferred_contract_size("GOLD#") is None
+    assert canonical_preferred_contract_size("") is None
+    assert canonical_preferred_contract_size(None) is None

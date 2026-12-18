@@ -1127,8 +1127,123 @@ def test_pending_order_resolves_canonical_symbol(tmp_path):
 
 
 def test_resolve_order_symbol_passthrough_and_cache(ctx):
+    # Bare 6-letter codes are canonical IDs now: EURUSD resolves
+    # through the inventory, where the verbatim match wins, and the
+    # resolver is built once and cached on the context.
     assert resolve_order_symbol(ctx, "EURUSD") == "EURUSD"
-    assert ctx.symbol_resolver is None  # exact names never build a resolver
+    assert ctx.symbol_resolver is not None
+    resolver = ctx.symbol_resolver
+    assert resolve_order_symbol(ctx, "EURUSD") == "EURUSD"
+    assert ctx.symbol_resolver is resolver
+
+
+def _gold_rows():
+    return [
+        _symbol_row(
+            "GOLD#",
+            currency_base="XAU",
+            currency_profit="USD",
+            trade_contract_size=100.0,
+            digits=2,
+            point=0.01,
+        ),
+    ]
+
+
+def test_resolve_order_symbol_bare_xauusd_resolves_to_gold_alias(tmp_path):
+    fake = _FakeMt5(symbol_rows=_gold_rows(), ticks={}, account=_account())
+    ctx, driver = _ctx_with(fake, tmp_path)
+    try:
+        assert resolve_order_symbol(ctx, "XAUUSD") == "GOLD#"
+    finally:
+        driver.disconnect()
+
+
+def test_market_order_bare_xauusd_dispatches_gold_alias(tmp_path):
+    fake = _FakeMt5(
+        symbol_rows=_gold_rows(),
+        ticks={"GOLD#": _tick(bid=2640.0, ask=2640.5)},
+        account=_account(),
+    )
+    ctx, driver = _ctx_with(fake, tmp_path)
+    try:
+        out = market_order(ctx, symbol="XAUUSD", side="buy", volume=0.1)
+    finally:
+        driver.disconnect()
+    assert out["status"] == "done"
+    assert out["symbol"] == "GOLD#"
+    assert fake.sent_requests[0]["symbol"] == "GOLD#"
+
+
+def test_resolve_order_symbol_bare_unknown_falls_through_verbatim(tmp_path):
+    # Hidden-symbol caveat: absence from symbols_get() is not proof
+    # the terminal cannot trade the verbatim name — MT5 decides.
+    fake = _FakeMt5(symbol_rows=[_symbol_row("EURUSD")], ticks={}, account=_account())
+    ctx, driver = _ctx_with(fake, tmp_path)
+    try:
+        assert resolve_order_symbol(ctx, "ZZZZZZ") == "ZZZZZZ"
+    finally:
+        driver.disconnect()
+
+
+def test_resolve_order_symbol_bare_ambiguous_rejected_with_candidates(tmp_path):
+    rows = _xau_rows() + [
+        _symbol_row(
+            "XAUUSDm",
+            currency_base="XAU",
+            currency_profit="USD",
+            trade_contract_size=10.0,
+            digits=2,
+            point=0.01,
+        ),
+    ]
+    fake = _FakeMt5(symbol_rows=rows, ticks={}, account=_account())
+    ctx, driver = _ctx_with(fake, tmp_path)
+    try:
+        with pytest.raises(BridgeError) as excinfo:
+            resolve_order_symbol(ctx, "XAUUSD")
+        # No contract-size preference on the order path; an explicit
+        # expected_contract_size disambiguates.
+        assert resolve_order_symbol(ctx, "XAUUSD", expected_contract_size=100.0) == "XAUUSD.a"
+        assert resolve_order_symbol(ctx, "XAUUSD", expected_contract_size=10.0) == "XAUUSDm"
+    finally:
+        driver.disconnect()
+    assert excinfo.value.code is ErrorCode.VALIDATION
+    assert excinfo.value.details["status"] == "ambiguous"
+    assert set(excinfo.value.details["candidates"]) == {"XAUUSD.a", "XAUUSDm"}
+
+
+def test_resolve_order_symbol_verbatim_wins_over_suffix_variant(tmp_path):
+    rows = [
+        _symbol_row("EURUSD", currency_base="EUR", currency_profit="USD"),
+        _symbol_row("EURUSDm", currency_base="EUR", currency_profit="USD", trade_contract_size=10000.0),
+    ]
+    fake = _FakeMt5(symbol_rows=rows, ticks={}, account=_account())
+    ctx, driver = _ctx_with(fake, tmp_path)
+    try:
+        assert resolve_order_symbol(ctx, "EURUSD") == "EURUSD"
+        # Unparseable exact broker names never build a resolver.
+        ctx.symbol_resolver = None
+        assert resolve_order_symbol(ctx, "GOLD#") == "GOLD#"
+        assert ctx.symbol_resolver is None
+    finally:
+        driver.disconnect()
+
+
+def test_resolve_order_symbol_expected_contract_size_is_hard(tmp_path):
+    fake = _FakeMt5(symbol_rows=_gold_rows(), ticks={}, account=_account())
+    ctx, driver = _ctx_with(fake, tmp_path)
+    try:
+        assert resolve_order_symbol(ctx, "XAUUSD", expected_contract_size=100.0) == "GOLD#"
+        with pytest.raises(BridgeError) as excinfo:
+            resolve_order_symbol(ctx, "XAUUSD", expected_contract_size=10.0)
+        # Explicit discriminator + unknown symbol: strict, no fallthrough.
+        with pytest.raises(BridgeError):
+            resolve_order_symbol(ctx, "ZZZZZZ", expected_contract_size=100.0)
+    finally:
+        driver.disconnect()
+    assert excinfo.value.code is ErrorCode.VALIDATION
+    assert set(excinfo.value.details["candidates"]) == {"GOLD#"}
 
 
 # ----------------------------------------------------------------------

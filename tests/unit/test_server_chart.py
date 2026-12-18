@@ -6,6 +6,8 @@ codes, deltas and the rate budget are pure.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 from nse_bridge.server.chart import (
@@ -21,6 +23,8 @@ from nse_bridge.server.chart import (
     validate_chart_request,
 )
 from nse_bridge.server.uuid7 import new_uuid7_str
+from nse_bridge.symbols.inventory import SymbolInventory
+from nse_bridge.symbols.resolver import SymbolResolver
 
 pytestmark = pytest.mark.unit
 
@@ -68,7 +72,11 @@ def _service(**overrides):
 
 @pytest.mark.unit
 def test_validate_chart_request_ok_and_normalized():
-    assert validate_chart_request("eurusd", "m15", 100) == ("EURUSD", "M15", 100)
+    # Symbol case is PRESERVED (broker names can be case-sensitive,
+    # frames echo the requested symbol verbatim); only stripped.
+    # Timeframe is uppercased (contract enum).
+    assert validate_chart_request(" eurusd ", "m15", 100) == ("eurusd", "M15", 100)
+    assert validate_chart_request("Gold#", "M15", 100) == ("Gold#", "M15", 100)
 
 
 @pytest.mark.unit
@@ -332,3 +340,297 @@ def test_chart_data_frame_builder_shape():
     )
     assert tick["type"] == "chart.tick"
     assert tick["ticks"][0]["time_ms"] == "2026-11-16T19:53:00.034"
+
+
+# ----------------------------------------------------------------------
+# canonical → broker symbol resolution (gold alias)
+# ----------------------------------------------------------------------
+def _broker_row(name, *, base, quote, contract_size):
+    return SimpleNamespace(
+        name=name,
+        currency_base=base,
+        currency_profit=quote,
+        trade_contract_size=contract_size,
+        digits=2,
+        trade_tick_size=0.01,
+        trade_tick_value=1.0,
+        trade_mode=4,
+        trade_calc_mode=3,
+    )
+
+
+class _FakeSymbolSource:
+    def __init__(self, rows):
+        self.rows = list(rows)
+
+    def symbols_get(self):
+        return list(self.rows)
+
+    def symbol_info(self, name):
+        for row in self.rows:
+            if row.name.upper() == name.upper():
+                return row
+        return None
+
+    def symbol_select(self, name, enable=True):
+        return True
+
+
+def _alias_service(*rows):
+    """ChartService with a REAL resolver over a fake inventory.
+
+    Records every symbol the fetchers/Market-Watch prerequisite were
+    called with — MT5 must only ever see the exact broker name.
+    """
+    calls = {"ensure": [], "candles": [], "ticks": []}
+
+    def fetch_candles(symbol, timeframe, count, from_, to):
+        calls["candles"].append(symbol)
+        return _candles(min(count, 3))
+
+    def fetch_ticks(symbol, count, from_, to):
+        calls["ticks"].append(symbol)
+        return [{"time_ms": "2026-11-16T19:53:00.034", "bid": 2640.0, "ask": 2640.5}]
+
+    def ensure_market_watch(symbol):
+        calls["ensure"].append(symbol)
+
+    service = ChartService(
+        fetch_candles=fetch_candles,
+        fetch_ticks=fetch_ticks,
+        ensure_market_watch=ensure_market_watch,
+        symbol_resolver=SymbolResolver(SymbolInventory(_FakeSymbolSource(rows))),
+    )
+    service._alias_calls = calls  # type: ignore[attr-defined]
+    return service
+
+
+def _gold_row(name="GOLD#", contract_size=100.0):
+    return _broker_row(name, base="XAU", quote="USD", contract_size=contract_size)
+
+
+@pytest.mark.unit
+def test_chart_request_xauusd_resolves_to_gold_alias():
+    service = _alias_service(_gold_row())
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+            "include_ticks": True,
+        }
+    )
+    # MT5 saw only the exact broker name...
+    assert service._alias_calls == {"ensure": ["GOLD#"], "candles": ["GOLD#"], "ticks": ["GOLD#"]}
+    # ...while frames echo the requested canonical symbol verbatim.
+    assert frames[0]["symbol"] == "XAUUSD"
+    assert frames[0]["broker_symbol"] == "GOLD#"
+    assert frames[0]["status"] == "ok" and len(frames[0]["candles"]) == 3
+    assert frames[1]["type"] == "chart.tick"
+    assert frames[1]["symbol"] == "XAUUSD"
+    assert frames[1]["broker_symbol"] == "GOLD#"
+
+
+@pytest.mark.unit
+def test_chart_request_xauusd_resolves_to_suffixed_variant():
+    service = _alias_service(_gold_row("XAUUSDm", contract_size=10.0))
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+        }
+    )
+    # Sole mini candidate is accepted (preference is not a hard gate).
+    assert service._alias_calls["candles"] == ["XAUUSDm"]
+    assert frames[0]["symbol"] == "XAUUSD"
+    assert frames[0]["broker_symbol"] == "XAUUSDm"
+
+
+@pytest.mark.unit
+def test_chart_subscribe_stores_broker_symbol_for_poll():
+    service = _alias_service(_gold_row())
+    error = service.handle_subscribe(
+        {
+            "type": "chart.subscribe",
+            "subscription_id": "sub-gold",
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "include_ticks": True,
+        }
+    )
+    assert error is None
+    sub = service._subscriptions["sub-gold"]
+    assert sub.symbol == "XAUUSD"  # echoed in frames
+    assert sub.broker_symbol == "GOLD#"  # used for every MT5 poll
+    # No fetch at subscribe time.
+    assert service._alias_calls == {"ensure": [], "candles": [], "ticks": []}
+
+
+@pytest.mark.unit
+def test_chart_ambiguous_without_discriminator_fails_closed():
+    # Both variants carry the canonical contract size, so even the
+    # canonical preference cannot separate them.
+    service = _alias_service(
+        _gold_row("XAUUSD.a", contract_size=100.0),
+        _gold_row("XAUUSDm", contract_size=100.0),
+    )
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+        }
+    )
+    assert frames[0]["status"] == "error"
+    assert frames[0]["error_code"] == "symbol_not_found"
+    assert frames[0]["symbol"] == "XAUUSD"
+    assert "XAUUSD.a" in frames[0]["error_message"]
+    assert "XAUUSDm" in frames[0]["error_message"]
+    assert "broker_symbol" not in frames[0]
+    # Fail-closed: no MT5 fetch was attempted with a guessed name.
+    assert service._alias_calls == {"ensure": [], "candles": [], "ticks": []}
+    # Subscribe refuses the same way and registers nothing.
+    error = service.handle_subscribe(
+        {
+            "type": "chart.subscribe",
+            "subscription_id": "sub-amb",
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+        }
+    )
+    assert error is not None
+    assert error["error_code"] == "symbol_not_found"
+    assert service.subscription_count == 0
+
+
+@pytest.mark.unit
+def test_chart_ambiguous_canonical_preference_picks_standard_contract():
+    # Standard (100) + mini (10), server sent no discriminator: the
+    # canonical preference resolves exactly the standard variant.
+    service = _alias_service(
+        _gold_row("XAUUSD.a", contract_size=100.0),
+        _gold_row("XAUUSDm", contract_size=10.0),
+    )
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+        }
+    )
+    assert service._alias_calls["candles"] == ["XAUUSD.a"]
+    assert frames[0]["symbol"] == "XAUUSD"
+    assert frames[0]["broker_symbol"] == "XAUUSD.a"
+
+
+@pytest.mark.unit
+def test_chart_expected_contract_size_disambiguates_and_is_hard():
+    service = _alias_service(
+        _gold_row("XAUUSD.a", contract_size=100.0),
+        _gold_row("XAUUSDm", contract_size=10.0),
+    )
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+            "expected_contract_size": 10,
+        }
+    )
+    assert service._alias_calls["candles"] == ["XAUUSDm"]
+    assert frames[0]["broker_symbol"] == "XAUUSDm"
+    # Explicit expectation matching nothing: hard failure, no fetch.
+    service2 = _alias_service(_gold_row("GOLD#", contract_size=10.0))
+    frames2 = service2.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+            "expected_contract_size": 100,
+        }
+    )
+    assert frames2[0]["error_code"] == "symbol_not_found"
+    assert "GOLD#" in frames2[0]["error_message"]
+    assert service2._alias_calls["candles"] == []
+
+
+@pytest.mark.unit
+def test_chart_not_found_symbol_readable_error_no_fetch():
+    service = _alias_service(_broker_row("EURUSD", base="EUR", quote="USD", contract_size=100000.0))
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+        }
+    )
+    assert frames[0]["status"] == "error"
+    assert frames[0]["error_code"] == "symbol_not_found"
+    assert frames[0]["symbol"] == "XAUUSD"
+    assert "XAU/USD" in frames[0]["error_message"]
+    assert service._alias_calls == {"ensure": [], "candles": [], "ticks": []}
+
+
+@pytest.mark.unit
+def test_chart_verbatim_eurusd_unchanged():
+    service = _alias_service(
+        _broker_row("EURUSD", base="EUR", quote="USD", contract_size=100000.0),
+        _broker_row("EURUSDm", base="EUR", quote="USD", contract_size=10000.0),
+    )
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "EURUSD",
+            "timeframe": "M15",
+            "count": 3,
+        }
+    )
+    # Verbatim inventory match wins over the suffixed variant.
+    assert service._alias_calls["candles"] == ["EURUSD"]
+    assert frames[0]["symbol"] == "EURUSD"
+    assert frames[0]["broker_symbol"] == "EURUSD"
+
+
+@pytest.mark.unit
+def test_chart_case_sensitive_broker_name_preserved():
+    service = _alias_service(_gold_row("Gold#"))
+    frames = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "XAUUSD",
+            "timeframe": "M5",
+            "count": 3,
+        }
+    )
+    assert service._alias_calls["ensure"] == ["Gold#"]
+    assert service._alias_calls["candles"] == ["Gold#"]
+    assert frames[0]["broker_symbol"] == "Gold#"
+    # Exact broker name requested directly also survives verbatim.
+    frames2 = service.handle_request(
+        {
+            "type": "chart.request",
+            "request_id": new_uuid7_str(),
+            "symbol": "Gold#",
+            "timeframe": "M5",
+            "count": 3,
+        }
+    )
+    assert frames2[0]["symbol"] == "Gold#"
+    assert frames2[0]["broker_symbol"] == "Gold#"

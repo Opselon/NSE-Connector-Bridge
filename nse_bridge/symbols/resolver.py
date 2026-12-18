@@ -32,7 +32,17 @@ Resolution rules (never guess)
    — can decide. Two candidates that are indistinguishable on all
    available metadata are ``ambiguous`` even WITH ``expected``
    metadata: there is nothing left to distinguish them with.
-6. No candidates → ``not_found``.
+   ``expected`` is a hard requirement: a sole candidate that does
+   not match it is ``ambiguous``, never silently accepted.
+6. ``preferred`` metadata is the soft counterpart, for chart data
+   only: with several candidates it resolves iff exactly one matches
+   the preference; a sole candidate resolves whatever its metadata
+   (a broker whose only gold is a 10 oz mini still serves candles);
+   zero or several preference matches stay ``ambiguous``. Order/GUI
+   callers do not pass ``preferred`` — their behaviour is unchanged.
+   When both are supplied, ``expected`` wins and ``preferred`` is
+   ignored.
+7. No candidates → ``not_found``.
 
 Cache
 -----
@@ -287,6 +297,7 @@ class SymbolResolver:
         self,
         canonical_id: str,
         expected: Mapping[str, Any] | None = None,
+        preferred: Mapping[str, Any] | None = None,
     ) -> ResolutionResult:
         """Resolve ``canonical_id`` to one exact broker symbol.
 
@@ -294,8 +305,17 @@ class SymbolResolver:
         :class:`SymbolMetadata` field names to values the caller
         requires (e.g. ``{"contract_size": 100}``) — the
         disambiguation basis when several candidates share a name.
-        Unknown ``expected`` keys raise :class:`ValueError` (fail
-        loudly, never silently ignore a disambiguation constraint).
+        It is a hard requirement: a sole non-matching candidate is
+        ``ambiguous``, not accepted. Unknown ``expected`` keys raise
+        :class:`ValueError` (fail loudly, never silently ignore a
+        disambiguation constraint).
+
+        ``preferred`` is the soft, chart-data-only counterpart: it
+        disambiguates several candidates iff exactly one matches, and
+        never rejects a sole candidate (mini-contract brokers still
+        serve chart data). Default ``None`` keeps every existing
+        order/GUI caller's behaviour unchanged. When both are given,
+        ``expected`` wins.
         """
         requested = str(canonical_id)
         canonical, found = self._find_candidates(requested)
@@ -365,6 +385,41 @@ class SymbolResolver:
                     if len({m.distinguishing_signature() for m in matching}) == 1
                     else f"{len(matching)} candidates for '{display}' match the expected metadata "
                     f"but differ on {differing_fields(matching)} — supply more metadata to disambiguate"
+                ),
+            )
+        if preferred and len(found) > 1:
+            # Soft chart-data preference (see module docstring rule
+            # 6): exactly one preference match disambiguates; zero or
+            # several stay ambiguous with the FULL candidate list as
+            # evidence. A sole candidate never reaches here — it is
+            # accepted below whatever its metadata, so a mini-only
+            # broker is not hard-rejected for chart data.
+            unknown = [k for k in preferred if k not in SymbolMetadata.__dataclass_fields__]
+            if unknown:
+                raise ValueError(f"unknown SymbolMetadata field(s) for disambiguation: {unknown!r}")
+            matching = [m for m in found if m.matches_expected(preferred)]
+            if len(matching) == 1:
+                return ResolutionResult(
+                    status=ResolutionStatus.RESOLVED,
+                    requested=requested,
+                    canonical_id=canonical,
+                    exact_symbol=matching[0].name,
+                    candidates=matching,
+                    reason=(
+                        f"single candidate '{matching[0].name}' matches the preferred metadata "
+                        f"{dict(preferred)} for '{display}'"
+                    ),
+                )
+            return ResolutionResult(
+                status=ResolutionStatus.AMBIGUOUS,
+                requested=requested,
+                canonical_id=canonical,
+                exact_symbol=None,
+                candidates=list(found),
+                reason=(
+                    f"{len(found)} candidates for '{display}' differ on {differing_fields(found)} and "
+                    f"{len(matching)} match the preferred metadata {dict(preferred)} — "
+                    "supply expected metadata to disambiguate"
                 ),
             )
         if len(found) == 1:

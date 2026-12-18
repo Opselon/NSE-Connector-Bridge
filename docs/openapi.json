@@ -8459,6 +8459,19 @@
             ],
             "title": "Magic",
             "description": "Override magic; default = explicitly configured bridge magic, or no magic stamped when none is configured"
+          },
+          "expected_contract_size": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Contract Size",
+            "description": "Optional hard contract-size discriminator for canonical-symbol resolution (e.g. 100 for standard gold); ambiguous resolution without it is rejected, never guessed"
           }
         },
         "type": "object",
@@ -9047,6 +9060,19 @@
               }
             ],
             "title": "Magic"
+          },
+          "expected_contract_size": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Contract Size",
+            "description": "Optional hard contract-size discriminator for canonical-symbol resolution (e.g. 100 for standard gold); ambiguous resolution without it is rejected, never guessed"
           }
         },
         "type": "object",
@@ -10151,6 +10177,19 @@
               }
             ],
             "title": "Magic"
+          },
+          "expected_contract_size": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Contract Size",
+            "description": "Optional hard contract-size discriminator for canonical-symbol resolution (e.g. 100 for standard gold); ambiguous resolution without it is rejected, never guessed"
           }
         },
         "type": "object",
