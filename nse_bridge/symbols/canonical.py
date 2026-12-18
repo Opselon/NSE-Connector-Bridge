@@ -67,6 +67,11 @@ BROKER_BASE_ALIASES: dict[str, str] = {
     "GOLD": "XAU",
 }
 
+#: Major fiat currency codes. A canonical pair of two of these is a
+#: major FX instrument whose standard contract size is 100,000 units
+#: of the base currency.
+MAJOR_FIAT_CURRENCIES: frozenset[str] = frozenset({"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD"})
+
 #: Longest broker suffix accepted after the ``BASE+QUOTE`` core.
 #: Real broker suffixes are short — ``M``, ``PRO``, ``ECN``, ``RAW``,
 #: ``STD``, ``MICRO`` (5) — so a longer tail is not a broker suffix,
@@ -167,3 +172,33 @@ def broker_name_matches(name: str, base: str, quote: str) -> bool:
         if normalized.startswith(core) and is_broker_suffix(normalized[len(core) :]):
             return True
     return False
+
+
+def canonical_preferred_contract_size(raw: str | None) -> float | None:
+    """Standard contract size for a known canonical instrument, or ``None``.
+
+    This is a *preference* basis for chart-data disambiguation only —
+    never a hard requirement and never an order-path guess. When a
+    broker offers both a standard and a mini variant (e.g.
+    ``XAUUSD.a`` at 100 oz and ``XAUUSDm`` at 10 oz) and the server
+    supplied no explicit ``expected_contract_size``, the variant
+    matching the canonical standard is the instrument the canonical
+    ID denotes. A sole candidate is still accepted whatever its
+    contract size (a broker whose only gold is a 10 oz mini must
+    still serve chart data); that sole-candidate rule lives in
+    :meth:`SymbolResolver.resolve`'s ``preferred`` handling.
+
+    Known standards: ``XAU/USD`` = 100 (troy ounces), major-FX pairs
+    (both sides in :data:`MAJOR_FIAT_CURRENCIES`) = 100,000. Anything
+    else returns ``None`` — no preference is invented for instruments
+    whose standard size this table does not state.
+    """
+    parsed = parse_canonical_id(raw)
+    if parsed is None:
+        return None
+    base, quote = parsed
+    if base == "XAU" and quote == "USD":
+        return 100.0
+    if base in MAJOR_FIAT_CURRENCIES and quote in MAJOR_FIAT_CURRENCIES:
+        return 100_000.0
+    return None

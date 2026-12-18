@@ -873,3 +873,44 @@ def test_v2_market_preflight_rejects_volume_below_min(ctx):
     assert excinfo.value.code is ErrorCode.VALIDATION
     assert "volume_below_min" in str(excinfo.value.details.get("reasons"))
     assert ctx.driver._mt5.send_calls == 0
+
+
+def test_v2_bare_xauusd_resolves_to_gold_alias_before_preflight(ctx):
+    # Broker names gold GOLD# (no XAUUSD symbol): the canonical bare
+    # symbol must resolve before MT5 pre-flight symbol_info, and the
+    # dispatched order must carry the exact broker name.
+    fake = ctx.driver._mt5
+    gold = fake.symbol_info("GOLD#")
+    gold.currency_base = "XAU"
+    gold.currency_profit = "USD"
+    gold.trade_contract_size = 100.0
+    fake.symbols_get = lambda: [gold]
+    req = V2OpenOrderRequest.from_operation(
+        {
+            "type": "open_order",
+            "symbol": "XAUUSD",
+            "side": "buy",
+            "volume": 0.1,
+            "order_type": "market",
+            "expected_contract_size": 100,
+        }
+    )
+    assert req.expected_contract_size == 100.0
+    out = execute_v2_open_order(ctx, req, flag_enabled=True, negotiation=NEGOTIATED)
+    assert out["status"] == "done"
+    assert out["symbol"] == "GOLD#"
+    assert fake.sent_requests[0]["symbol"] == "GOLD#"
+
+
+def test_v2_from_operation_rejects_non_positive_expected_contract_size():
+    with pytest.raises(ValueError, match="expected_contract_size must be > 0"):
+        V2OpenOrderRequest.from_operation(
+            {
+                "type": "open_order",
+                "symbol": "XAUUSD",
+                "side": "buy",
+                "volume": 0.1,
+                "order_type": "market",
+                "expected_contract_size": 0,
+            }
+        )

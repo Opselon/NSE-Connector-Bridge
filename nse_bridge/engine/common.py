@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
+
+from loguru import logger
 
 from ..config import BridgeSettings
 from ..errors import BridgeError, ErrorCode
@@ -326,8 +329,9 @@ class BridgeContext:
     #: trade_break_even v2 commands install rules through it.
     policy_service: Any = None
     #: Canonical-ID resolver (spec §4 / gap C2), lazily built on the
-    #: first canonical ``BASE/QUOTE`` order symbol — never built for
-    #: exact broker names, so existing callers pay nothing for it.
+    #: first resolvable order/chart symbol and shared by both paths
+    #: (one cached broker inventory). Never built for unparseable
+    #: exact broker names (``GOLD#``, ``XAUUSD.a``).
     symbol_resolver: Any = None  # SymbolResolver, built by get_symbol_resolver
     #: Close-path IPC cache (P1-4): trade constants + per-symbol
     #: filling modes, shared by every engine caller on this context.
@@ -425,25 +429,74 @@ def get_symbol_resolver(ctx: BridgeContext):
     return ctx.symbol_resolver
 
 
-def resolve_order_symbol(ctx: BridgeContext, symbol: str) -> str:
+def resolve_order_symbol(
+    ctx: BridgeContext,
+    symbol: str,
+    expected_contract_size: float | None = None,
+) -> str:
     """Resolve an order symbol to the exact broker symbol (spec §4, gap C2).
 
-    Only inputs containing ``/`` take the resolution path — a broker
-    symbol name never contains ``/``, so every existing exact-name
-    caller passes through untouched (zero behaviour change). A canonical
-    ``BASE/QUOTE`` input is resolved through the C1 resolver: an
-    ambiguous or unknown canonical ID is a VALIDATION rejection, never
-    a guess and never a verbatim fallback; an unreachable broker symbol
-    list is likewise a rejection, never a silent pass-through.
+    Inputs, in order:
+
+    * ``BASE/QUOTE`` canonical IDs (contain ``/`` — a broker name
+      never does) resolve STRICTLY through the resolver: ambiguous,
+      unknown, or an unreachable broker symbol list is a VALIDATION
+      rejection, never a guess and never a verbatim fallback.
+    * Bare 6-letter codes (``XAUUSD``, ``EURUSD``) are canonical IDs
+      too — the server sends bare canonical symbols, and a broker
+      may name gold ``GOLD#`` with no ``XAUUSD`` at all. A verbatim
+      inventory match wins (exact broker name, case-insensitive, so
+      ``EURUSD`` stays ``EURUSD`` even beside ``EURUSDm``); otherwise
+      the canonical candidates decide. Ambiguous → VALIDATION
+      rejection carrying the candidate names (no contract-size
+      preference on the order path — choosing a contract size for a
+      trade is never guessed). Not found → the input passes through
+      verbatim: ``symbols_get()`` may hide symbols the terminal
+      still trades (hidden-symbol caveat), so MT5's own
+      ``symbol_info``/``order_check`` stays the definitive error.
+      An unreachable symbol list likewise falls through verbatim for
+      bare inputs — the downstream MT5 checks still fail closed.
+    * Anything else (``GOLD#``, ``XAUUSD.a``, ``US30``) is an exact
+      broker name and passes through untouched; the resolver is
+      never built for it.
+
+    ``expected_contract_size``, when the operation carries it, is a
+    hard disambiguation requirement for every input shape: it is
+    passed as ``expected={"contract_size": ...}`` and any
+    ambiguous/not-found/unavailable outcome rejects — an explicit
+    discriminator is never silently ignored.
     """
     symbol = (symbol or "").strip()
-    if "/" not in symbol:
-        return symbol
+    if expected_contract_size is not None and (
+        isinstance(expected_contract_size, bool)
+        or not isinstance(expected_contract_size, (int, float))
+        or not math.isfinite(float(expected_contract_size))
+        or not expected_contract_size > 0
+    ):
+        raise BridgeError(
+            ErrorCode.VALIDATION,
+            f"expected_contract_size {expected_contract_size!r} is not a positive number.",
+            http_status=422,
+            details={"symbol": symbol, "status": "invalid_expected_contract_size"},
+        )
+    from ..symbols.canonical import parse_canonical_id
     from ..symbols.resolver import ResolutionStatus
 
+    strict = "/" in symbol or expected_contract_size is not None
+    if not strict and parse_canonical_id(symbol) is None:
+        return symbol
+    expected = {"contract_size": float(expected_contract_size)} if expected_contract_size is not None else None
     try:
-        result = get_symbol_resolver(ctx).resolve(symbol)
-    except Exception as exc:  # unresolvable == untradable here
+        result = get_symbol_resolver(ctx).resolve(symbol, expected=expected)
+    except Exception as exc:  # broker symbol list unavailable
+        if not strict:
+            logger.warning(
+                "[ORDER] symbol list unavailable resolving bare symbol {} — passing through verbatim "
+                "for MT5 to decide ({})",
+                symbol,
+                type(exc).__name__,
+            )
+            return symbol
         raise BridgeError(
             ErrorCode.VALIDATION,
             f"Cannot resolve canonical symbol {symbol!r}: broker symbol list unavailable ({exc}).",
@@ -452,6 +505,14 @@ def resolve_order_symbol(ctx: BridgeContext, symbol: str) -> str:
         ) from exc
     if result.status is ResolutionStatus.RESOLVED and result.exact_symbol:
         return result.exact_symbol
+    if not strict and result.status is ResolutionStatus.NOT_FOUND:
+        # Hidden-symbol caveat: absence from symbols_get() is not
+        # proof the terminal cannot trade the verbatim name.
+        logger.warning(
+            "[ORDER] bare symbol {} not in broker inventory — passing through verbatim for MT5 to decide",
+            symbol,
+        )
+        return symbol
     raise BridgeError(
         ErrorCode.VALIDATION,
         f"Cannot resolve canonical symbol {symbol!r}: {result.status.value} — {result.reason}",

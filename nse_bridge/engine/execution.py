@@ -47,6 +47,12 @@ class MarketOrderRequest(BaseModel):
         None,
         description="Override magic; default = explicitly configured bridge magic, or no magic stamped when none is configured",
     )
+    expected_contract_size: float | None = Field(
+        None,
+        gt=0.0,
+        description="Optional hard contract-size discriminator for canonical-symbol resolution "
+        "(e.g. 100 for standard gold); ambiguous resolution without it is rejected, never guessed",
+    )
 
 
 @command(
@@ -71,6 +77,7 @@ def trade_send_market_order(ctx: BridgeContext, params: MarketOrderRequest) -> d
         deviation=params.deviation,
         comment=params.comment,
         magic=params.magic,
+        expected_contract_size=params.expected_contract_size,
     )
 
 
@@ -82,6 +89,12 @@ class SimpleOrderRequest(BaseModel):
     deviation: int = Field(20, ge=0, le=1000)
     comment: str = Field("NSE_MARKET", max_length=31)
     magic: int | None = None
+    expected_contract_size: float | None = Field(
+        None,
+        gt=0.0,
+        description="Optional hard contract-size discriminator for canonical-symbol resolution "
+        "(e.g. 100 for standard gold); ambiguous resolution without it is rejected, never guessed",
+    )
 
 
 @command(
@@ -105,6 +118,7 @@ def trade_send_buy_order(ctx: BridgeContext, params: SimpleOrderRequest) -> dict
         deviation=params.deviation,
         comment=params.comment,
         magic=params.magic,
+        expected_contract_size=params.expected_contract_size,
     )
 
 
@@ -129,6 +143,7 @@ def trade_send_sell_order(ctx: BridgeContext, params: SimpleOrderRequest) -> dic
         deviation=params.deviation,
         comment=params.comment,
         magic=params.magic,
+        expected_contract_size=params.expected_contract_size,
     )
 
 
@@ -146,6 +161,12 @@ class PendingOrderRequest(BaseModel):
     expiration_utc: str | None = None
     comment: str = Field("NSE_PENDING", max_length=31)
     magic: int | None = None
+    expected_contract_size: float | None = Field(
+        None,
+        gt=0.0,
+        description="Optional hard contract-size discriminator for canonical-symbol resolution "
+        "(e.g. 100 for standard gold); ambiguous resolution without it is rejected, never guessed",
+    )
 
 
 def validate_pending(
@@ -320,9 +341,10 @@ def trade_send_pending_order(ctx: BridgeContext, params: PendingOrderRequest) ->
     rejection: the placed order's ticket is returned and reconciled.
     """
     ctx.driver.ensure_connected()
-    # Canonical ``BASE/QUOTE`` spellings resolve to the exact broker
-    # symbol here (spec §4); exact broker names pass through untouched.
-    symbol = resolve_order_symbol(ctx, params.symbol.strip())
+    # Canonical spellings (``BASE/QUOTE`` and bare ``XAUUSD``)
+    # resolve to the exact broker symbol here (spec §4); exact
+    # broker names pass through untouched.
+    symbol = resolve_order_symbol(ctx, params.symbol.strip(), expected_contract_size=params.expected_contract_size)
     reasons = validate_pending(
         ctx,
         symbol,

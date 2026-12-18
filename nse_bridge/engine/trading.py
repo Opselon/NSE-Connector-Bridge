@@ -314,6 +314,7 @@ def market_order(
     deviation: int = 20,
     comment: str = "NSE_MARKET",
     magic: int | None = None,
+    expected_contract_size: float | None = None,
 ) -> dict[str, Any]:
     """Market order with ambiguous-fill recovery (ported execute_market_order).
 
@@ -325,9 +326,10 @@ def market_order(
     """
     symbol = symbol.strip()
     ctx.driver.ensure_connected()
-    # Canonical ``BASE/QUOTE`` spellings resolve to the exact broker
-    # symbol here (spec §4); exact broker names pass through untouched.
-    symbol = resolve_order_symbol(ctx, symbol)
+    # Canonical spellings (``BASE/QUOTE`` and bare ``XAUUSD``)
+    # resolve to the exact broker symbol here (spec §4); exact
+    # broker names pass through untouched.
+    symbol = resolve_order_symbol(ctx, symbol, expected_contract_size=expected_contract_size)
     tick = _fresh_tick(ctx, symbol)
     # A3: a tick with a missing/zero price must never reach the broker
     # as a zero-price order — fail closed here, before dispatch.

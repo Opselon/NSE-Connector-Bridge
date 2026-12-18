@@ -8,13 +8,15 @@ the subscribed interval.
 Frames (server → Connector):
 
 - ``chart.request`` — one-shot candles: ``{type, request_id (uuidv7),
-  symbol, timeframe, from?, to?, count, include_ticks}``. Timeframe ∈
+  symbol, timeframe, from?, to?, count, include_ticks,
+  expected_contract_size?}``. Timeframe ∈
   ``M1 M5 M15 M30 H1 H4 D1 W1 MN1``; ``count`` ≤ 1000 (larger ranges
   MUST be paged by the server with successive requests). ``from``/``to``
   are broker-time strings (same verbatim rule as §3.3); if both are
   absent the latest ``count`` candles are returned.
 - ``chart.subscribe`` — ``{type, subscription_id (uuidv7), symbol,
-  timeframe, poll_interval_s, include_ticks}``. Poll 5–3600 s
+  timeframe, poll_interval_s, include_ticks,
+  expected_contract_size?}``. Poll 5–3600 s
   (default 15). Max 20 concurrent subscriptions per device; the 21st
   is refused with ``chart.error`` code ``subscription_limit``.
   Subscriptions push ``chart.data`` DELTAS (new/changed candles only)
@@ -61,6 +63,32 @@ Rules:
 - Symbol availability: any symbol the terminal has is requestable.
   An unknown symbol is an error (``symbol_not_found``), never an
   invented empty series.
+- Canonical → broker resolution: the server sends canonical symbols
+  (e.g. ``XAUUSD``) but a broker may name the instrument differently
+  (``GOLD#``, ``XAUUSDm``, …) and the server stores no symbol
+  inventory, so the Bridge resolves the requested symbol to the
+  exact broker name ONCE per request/subscription (canonical
+  resolver, cached inventory) and uses that exact name for every
+  MT5 call (Market Watch, candles, ticks). Wire compatibility:
+  every outbound frame keeps ``symbol`` = the requested canonical
+  symbol verbatim (the server stores candles by frame symbol and
+  drops ticks whose symbol differs from the subscription symbol);
+  the resolved name travels only in the additive, optional
+  ``broker_symbol`` field, which older servers ignore. Ambiguous
+  symbols fail closed with ``symbol_not_found`` (the existing code
+  the server special-cases) and candidate names in
+  ``error_message`` — never a guess. A symbol absent from the
+  inventory is probed verbatim through the Market-Watch
+  prerequisite (``symbols_get()`` may omit exact broker names the
+  terminal still serves; MT5 ``symbol_info`` is definitive and
+  answers ``symbol_not_found`` when the name truly does not exist).
+  An optional
+  ``expected_contract_size`` in the request/subscribe frame is a
+  hard disambiguation requirement; without it, a canonical
+  contract-size preference (XAUUSD = 100, major FX = 100000)
+  disambiguates several candidates only when exactly one matches,
+  and a sole candidate is always accepted (mini-only brokers still
+  serve chart data).
 - Market-Watch prerequisite chain (§17.1.2): before a chart/tick
   query for a symbol not in Market Watch, the Connector MUST run
   ``add_marketwatch_symbol`` first (local equivalent:
@@ -75,6 +103,7 @@ Rules:
 
 from __future__ import annotations
 
+import math
 import time
 from collections import deque
 from collections.abc import Callable
@@ -85,6 +114,7 @@ from typing import Any
 from loguru import logger
 
 from ..errors import BridgeError
+from ..symbols.canonical import canonical_preferred_contract_size
 
 __all__ = [
     "CHART_FRAMES_PER_MINUTE",
@@ -172,8 +202,14 @@ def validate_chart_request(symbol: str, timeframe: str, count: int) -> tuple[str
     batching limit — with a warning, never answered with an invented
     code. A non-integer count is malformed and is answered with
     ``unsupported_timeframe`` (the §17.1.4 "client bug" code).
+
+    The symbol is stripped but NOT uppercased: broker symbol names
+    can be case-sensitive (``Gold#``), and outbound frames must echo
+    the requested symbol verbatim. Canonical parsing inside the
+    resolver is case-insensitive, so ``xauusd`` still resolves.
+    The timeframe IS uppercased (contract enum, case-insensitive).
     """
-    symbol = (symbol or "").strip().upper()
+    symbol = (symbol or "").strip()
     if not symbol:
         raise ChartError(ChartErrorCode.SYMBOL_NOT_FOUND, "chart request has no symbol")
     timeframe = (timeframe or "").strip().upper()
@@ -206,11 +242,16 @@ def build_chart_data_frame(
     timeframe: str,
     candles: list[dict[str, Any]],
     broker_time: str,
+    broker_symbol: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    frame: dict[str, Any] = {
         "type": "chart.data",
         "request_id": request_id,
         "subscription_id": subscription_id,
+        # ``symbol`` is ALWAYS the requested (canonical) symbol
+        # verbatim — the server stores candles under it. The exact
+        # broker name MT5 was queried with is additive observability
+        # only, in ``broker_symbol``.
         "symbol": symbol,
         "timeframe": timeframe,
         "candles": candles,
@@ -219,6 +260,9 @@ def build_chart_data_frame(
         "complete": True,
         "status": "ok",
     }
+    if broker_symbol is not None:
+        frame["broker_symbol"] = broker_symbol
+    return frame
 
 
 def build_chart_error_frame(
@@ -229,14 +273,17 @@ def build_chart_error_frame(
     timeframe: str,
     code: str,
     message: str,
+    broker_symbol: str | None = None,
 ) -> dict[str, Any]:
     """``chart.data`` with ``status: "error"`` (§17.1.4).
 
     Error payloads MUST carry the ``request_id`` / ``subscription_id``
     so the server can correlate them, and MUST NOT echo raw MT5
-    internals beyond the ``error_message`` string.
+    internals beyond the ``error_message`` string. ``symbol`` is the
+    requested symbol verbatim; ``broker_symbol`` (when resolution
+    succeeded before the failure) is additive observability only.
     """
-    return {
+    frame: dict[str, Any] = {
         "type": "chart.data",
         "request_id": request_id,
         "subscription_id": subscription_id,
@@ -250,6 +297,9 @@ def build_chart_error_frame(
         "error_code": code,
         "error_message": message,
     }
+    if broker_symbol is not None:
+        frame["broker_symbol"] = broker_symbol
+    return frame
 
 
 def build_chart_tick_frame(
@@ -259,16 +309,22 @@ def build_chart_tick_frame(
     symbol: str,
     ticks: list[dict[str, Any]],
     broker_time: str,
+    broker_symbol: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    frame: dict[str, Any] = {
         "type": "chart.tick",
         "subscription_id": subscription_id,
         "request_id": request_id,
+        # Requested symbol verbatim — the server drops ticks whose
+        # symbol differs from the subscription symbol.
         "symbol": symbol,
         "ticks": ticks[:CHART_MAX_COUNT],
         "broker_time": broker_time,
         "received_at": _utc_now_iso(),
     }
+    if broker_symbol is not None:
+        frame["broker_symbol"] = broker_symbol
+    return frame
 
 
 class ChartRateLimiter:
@@ -310,13 +366,50 @@ class ChartRateLimiter:
         return len(self._sent)
 
 
+def _parse_expected_contract_size(frame: dict[str, Any]) -> float | None:
+    """Optional ``expected_contract_size`` discriminator from a frame.
+
+    Absent/``None`` → ``None`` (canonical preference applies). A
+    present value must be a positive finite number — anything else
+    is a malformed frame, answered with ``unsupported_timeframe``
+    (the §17.1.4 "client bug" code, same as a non-integer count)
+    rather than silently resolving without the discriminator the
+    sender thought it supplied.
+    """
+    raw = frame.get("expected_contract_size")
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ChartError(
+            ChartErrorCode.UNSUPPORTED_TIMEFRAME,
+            "expected_contract_size is not a positive number",
+        )
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ChartError(
+            ChartErrorCode.UNSUPPORTED_TIMEFRAME,
+            "expected_contract_size is not a positive number",
+        ) from None
+    if not math.isfinite(value) or value <= 0.0:
+        raise ChartError(
+            ChartErrorCode.UNSUPPORTED_TIMEFRAME,
+            "expected_contract_size is not a positive number",
+        )
+    return value
+
+
 @dataclass
 class ChartSubscription:
     subscription_id: str
+    #: Requested (canonical) symbol — echoed verbatim in every frame.
     symbol: str
     timeframe: str
     poll_interval_s: int
     include_ticks: bool
+    #: Exact broker symbol resolved once at subscribe time; every MT5
+    #: poll/fetch/Market-Watch call uses this name, never ``symbol``.
+    broker_symbol: str = ""
     next_poll_at: float = 0.0
     last_candle_time: str | None = None
 
@@ -332,11 +425,22 @@ class ChartService:
     ``symbol_not_in_market_watch``) when the prerequisite chain fails.
     The fetchers are synchronous (they run on the MT5 worker thread
     via ``run_in_threadpool`` at the call site).
+
+    ``symbol_resolver`` is the canonical→broker resolver
+    (``nse_bridge.symbols.resolver.SymbolResolver``, shared cached
+    inventory with the order path). When injected, the requested
+    symbol is resolved ONCE per request/subscription and every
+    fetcher/Market-Watch call receives the exact broker name, while
+    outbound frames keep echoing the requested symbol (plus the
+    additive ``broker_symbol``). When ``None`` (unit tests, mock
+    embeddings without an inventory) the requested symbol passes to
+    the fetchers verbatim — the pre-resolution behaviour.
     """
 
     fetch_candles: Callable[..., list[dict[str, Any]]]
     fetch_ticks: Callable[..., list[dict[str, Any]]] | None = None
     ensure_market_watch: Callable[[str], None] | None = None
+    symbol_resolver: Any = None
     clock: Callable[[], float] = time.monotonic
     rate_limiter: ChartRateLimiter = field(default_factory=ChartRateLimiter)
     _subscriptions: dict[str, ChartSubscription] = field(default_factory=dict)
@@ -346,6 +450,71 @@ class ChartService:
     @property
     def subscription_count(self) -> int:
         return len(self._subscriptions)
+
+    def _resolve_broker_symbol(self, symbol: str, expected_contract_size: float | None) -> str:
+        """Resolve a requested symbol to the exact broker symbol.
+
+        Fail-closed on ambiguity: several candidates that neither an
+        explicit ``expected_contract_size`` (hard requirement) nor
+        the canonical contract-size preference (soft, chart-only;
+        a sole candidate such as mini gold is always accepted — see
+        ``SymbolResolver.resolve(preferred=...)``) can separate raise
+        :class:`ChartError` ``symbol_not_found`` (the existing code
+        the server special-cases) with candidate names in the
+        message, and no fetch is attempted with a guessed name.
+
+        Not-found is different: ``symbols_get()`` may omit exact
+        broker names the terminal still serves (hidden-symbol
+        caveat), so a bare requested name absent from the inventory
+        — or an unavailable inventory — is returned verbatim for the
+        Market-Watch prerequisite to probe with MT5
+        ``symbol_info``, which is definitive: a truly unknown name
+        still answers ``symbol_not_found`` before any candle fetch,
+        and a hidden exact name is served. Slash canonical IDs are
+        never exact broker names, so they are not probed; an
+        explicit ``expected_contract_size`` is likewise strict (its
+        contract size cannot be verified against an omitted symbol).
+        """
+        if self.symbol_resolver is None:
+            return symbol
+        expected = {"contract_size": expected_contract_size} if expected_contract_size is not None else None
+        preferred = None
+        if expected is None:
+            preferred_size = canonical_preferred_contract_size(symbol)
+            if preferred_size is not None:
+                preferred = {"contract_size": preferred_size}
+        try:
+            result = self.symbol_resolver.resolve(symbol, expected=expected, preferred=preferred)
+        except Exception as exc:  # broker symbol list unavailable
+            if expected is None and "/" not in symbol:
+                logger.warning(
+                    "[CHART] symbol list unavailable resolving {} ({}) — probing verbatim via Market Watch",
+                    symbol,
+                    type(exc).__name__,
+                )
+                return symbol
+            logger.warning("[CHART] symbol resolution failed for {}: {}", symbol, type(exc).__name__)
+            raise ChartError(
+                ChartErrorCode.SYMBOL_NOT_FOUND,
+                f"symbol {symbol!r} could not be resolved: broker symbol list unavailable ({type(exc).__name__})",
+            ) from exc
+        status = getattr(result.status, "value", str(result.status))
+        if status == "resolved" and result.exact_symbol:
+            return str(result.exact_symbol)
+        if status == "not_found" and expected is None and "/" not in symbol:
+            # Hidden-symbol caveat: probe the exact requested name
+            # through ensure_market_watch (MT5 symbol_info decides).
+            logger.warning(
+                "[CHART] symbol {} absent from broker inventory — probing verbatim via Market Watch",
+                symbol,
+            )
+            return symbol
+        candidates = [str(c.name) for c in result.candidates]
+        message = f"symbol {symbol!r} could not be resolved on this broker/terminal: {result.reason}"
+        if candidates:
+            message += f"; candidates: {', '.join(candidates)}"
+        logger.warning("[CHART] {}", message)
+        raise ChartError(ChartErrorCode.SYMBOL_NOT_FOUND, message)
 
     def handle_request(self, frame: dict[str, Any]) -> list[dict[str, Any]]:
         """Answer one ``chart.request`` (§17.1.1). Returns frames to send.
@@ -364,6 +533,22 @@ class ChartService:
             return [dict(self._request_cache[request_id])]
         try:
             symbol, timeframe, count = validate_chart_request(symbol, timeframe, frame.get("count", CHART_MAX_COUNT))
+            expected_contract_size = _parse_expected_contract_size(frame)
+        except ChartError as exc:
+            return [
+                build_chart_error_frame(
+                    request_id=request_id,
+                    subscription_id=None,
+                    symbol=symbol.strip(),
+                    timeframe=timeframe,
+                    code=exc.code,
+                    message=exc.message,
+                )
+            ]
+        # Resolve canonical → exact broker name ONCE; every MT5 call
+        # below uses broker_symbol, every frame echoes ``symbol``.
+        try:
+            broker_symbol = self._resolve_broker_symbol(symbol, expected_contract_size)
         except ChartError as exc:
             return [
                 build_chart_error_frame(
@@ -376,7 +561,7 @@ class ChartService:
                 )
             ]
         try:
-            candles = self._fetch_with_prerequisite(symbol, timeframe, count, frame.get("from"), frame.get("to"))
+            candles = self._fetch_with_prerequisite(broker_symbol, timeframe, count, frame.get("from"), frame.get("to"))
         except ChartError as exc:
             return [
                 build_chart_error_frame(
@@ -386,6 +571,7 @@ class ChartService:
                     timeframe=timeframe,
                     code=exc.code,
                     message=exc.message,
+                    broker_symbol=broker_symbol,
                 )
             ]
         data = build_chart_data_frame(
@@ -395,6 +581,7 @@ class ChartService:
             timeframe=timeframe,
             candles=candles,
             broker_time=candles[-1]["time"] if candles else _utc_now_iso(),
+            broker_symbol=broker_symbol,
         )
         if len(self._request_cache) >= 100:  # bounded idempotency cache
             self._request_cache.pop(next(iter(self._request_cache)))
@@ -402,7 +589,7 @@ class ChartService:
         frames: list[dict[str, Any]] = [data]
         if frame.get("include_ticks") and self.fetch_ticks is not None:
             try:
-                ticks = self.fetch_ticks(symbol, count, frame.get("from"), frame.get("to"))
+                ticks = self.fetch_ticks(broker_symbol, count, frame.get("from"), frame.get("to"))
             except ChartError as exc:
                 return [
                     build_chart_error_frame(
@@ -412,6 +599,7 @@ class ChartService:
                         timeframe=timeframe,
                         code=exc.code,
                         message=exc.message,
+                        broker_symbol=broker_symbol,
                     )
                 ]
             frames.append(
@@ -421,34 +609,52 @@ class ChartService:
                     symbol=symbol,
                     ticks=ticks,
                     broker_time=ticks[-1]["time_ms"] if ticks else _utc_now_iso(),
+                    broker_symbol=broker_symbol,
                 )
             )
         return frames
 
     def _fetch_with_prerequisite(
-        self, symbol: str, timeframe: str, count: int, from_: Any, to: Any
+        self, broker_symbol: str, timeframe: str, count: int, from_: Any, to: Any
     ) -> list[dict[str, Any]]:
         """Market-Watch prerequisite chain (§17.1.2) + one retry.
 
-        The prerequisite failure is retried ONCE after the add
-        (§17.1.4 ``symbol_not_in_market_watch`` — "Yes, once, after
-        the prerequisite").
+        ``broker_symbol`` is the exact broker name (already resolved
+        from the requested canonical symbol) — MT5 only ever sees
+        this name. The prerequisite failure is retried ONCE after the
+        add (§17.1.4 ``symbol_not_in_market_watch`` — "Yes, once,
+        after the prerequisite").
         """
         if self.ensure_market_watch is not None:
             try:
-                self.ensure_market_watch(symbol)
+                self.ensure_market_watch(broker_symbol)
             except ChartError as exc:
                 if exc.code == ChartErrorCode.SYMBOL_NOT_IN_MARKET_WATCH:
-                    logger.warning("[CHART] Market Watch add failed for {} — retrying once", symbol)
-                    self.ensure_market_watch(symbol)  # raises again on failure
+                    logger.warning("[CHART] Market Watch add failed for {} — retrying once", broker_symbol)
+                    self.ensure_market_watch(broker_symbol)  # raises again on failure
                 else:
                     raise
-        return self.fetch_candles(symbol, timeframe, count, from_, to)
+        return self.fetch_candles(broker_symbol, timeframe, count, from_, to)
 
     # ------------------------------------------------------------------
     def handle_subscribe(self, frame: dict[str, Any]) -> dict[str, Any] | None:
         """Register a ``chart.subscribe``. Returns an error frame when
-        refused (``subscription_limit``), else None (silent accept)."""
+        refused (``subscription_limit`` / ``symbol_not_found``), else
+        None (silent accept).
+
+        The requested symbol is resolved to the exact broker name
+        ONCE here and stored on the subscription; every poll then
+        fetches the broker name while frames echo the requested
+        symbol. An ambiguous symbol is refused immediately with
+        ``symbol_not_found`` — no subscription is registered and no
+        fetch is attempted. A name absent from the inventory is
+        stored verbatim and probed by the first poll's Market-Watch
+        prerequisite (hidden-symbol caveat; MT5 ``symbol_info``
+        decides, answering ``symbol_not_found`` when truly absent).
+        Synchronous and possibly blocking
+        on a cold inventory snapshot: callers on an event loop must
+        run this in a threadpool.
+        """
         subscription_id = frame.get("subscription_id")
         symbol = str(frame.get("symbol") or "")
         timeframe = str(frame.get("timeframe") or "")
@@ -457,11 +663,12 @@ class ChartService:
             return None
         try:
             symbol, timeframe, _ = validate_chart_request(symbol, timeframe, 1)
+            expected_contract_size = _parse_expected_contract_size(frame)
         except ChartError as exc:
             return build_chart_error_frame(
                 request_id=None,
                 subscription_id=subscription_id,
-                symbol=symbol,
+                symbol=symbol.strip(),
                 timeframe=timeframe,
                 code=exc.code,
                 message=exc.message,
@@ -474,6 +681,17 @@ class ChartService:
                 timeframe=timeframe,
                 code=ChartErrorCode.SUBSCRIPTION_LIMIT,
                 message=f"more than {CHART_MAX_SUBSCRIPTIONS} concurrent subscriptions on this device",
+            )
+        try:
+            broker_symbol = self._resolve_broker_symbol(symbol, expected_contract_size)
+        except ChartError as exc:
+            return build_chart_error_frame(
+                request_id=None,
+                subscription_id=subscription_id,
+                symbol=symbol,
+                timeframe=timeframe,
+                code=exc.code,
+                message=exc.message,
             )
         poll = frame.get("poll_interval_s", CHART_POLL_DEFAULT_S)
         try:
@@ -490,9 +708,17 @@ class ChartService:
             timeframe=timeframe,
             poll_interval_s=poll,
             include_ticks=bool(frame.get("include_ticks", False)),
+            broker_symbol=broker_symbol,
             next_poll_at=self.clock() + stagger,
         )
-        logger.info("[CHART] subscribed {} {} every {}s (id {})", symbol, timeframe, poll, subscription_id[:8])
+        logger.info(
+            "[CHART] subscribed {} (broker {}) {} every {}s (id {})",
+            symbol,
+            broker_symbol,
+            timeframe,
+            poll,
+            subscription_id[:8],
+        )
         return None
 
     def handle_unsubscribe(self, frame: dict[str, Any]) -> None:

@@ -62,7 +62,7 @@ from loguru import logger
 
 from .. import BRIDGE_VERSION
 from ..errors import BridgeError, ErrorCode
-from .common import BridgeContext
+from .common import BridgeContext, resolve_order_symbol
 from .execution import PendingOrderRequest, trade_send_pending_order, validate_market_open_params
 from .trading import market_order
 
@@ -172,6 +172,10 @@ class V2OpenOrderRequest:
     #: good-til-cancelled). Refused above COMMAND_TTL_MAX_SECS.
     expiry_secs: int | None = None
     comment: str = "NSE_OPEN"
+    #: Optional hard contract-size discriminator for canonical-symbol
+    #: resolution (e.g. 100 for standard gold). Absent = resolve
+    #: without it; ambiguous bare/canonical symbols then reject.
+    expected_contract_size: float | None = None
 
     @classmethod
     def from_operation(cls, operation: Mapping[str, Any]) -> V2OpenOrderRequest:
@@ -268,6 +272,9 @@ class V2OpenOrderRequest:
                 raise ValueError("v2 open_order expiry_secs must be a whole number of seconds")
             expiry_secs = int(expiry_num)
         comment = operation.get("comment")
+        expected_contract_size = _num(operation.get("expected_contract_size"), "expected_contract_size")
+        if expected_contract_size is not None and expected_contract_size <= 0:
+            raise ValueError("v2 open_order expected_contract_size must be > 0")
         return cls(
             symbol=str(symbol).strip(),
             side=cast(Literal["buy", "sell"], side),
@@ -280,6 +287,7 @@ class V2OpenOrderRequest:
             deviation=deviation,
             expiry_secs=expiry_secs,
             comment=str(comment) if comment not in (None, "") else "NSE_OPEN",
+            expected_contract_size=expected_contract_size,
         )
 
 
@@ -344,6 +352,14 @@ def execute_v2_open_order(
             http_status=422,
             details={"volume": request.volume},
         )
+    # Resolve canonical → exact broker name BEFORE the MT5
+    # pre-flight: the server sends bare canonical symbols (XAUUSD)
+    # while the broker may name the instrument GOLD# — pre-flight
+    # symbol_info on the canonical name would fail closed on a
+    # tradable instrument. Ambiguous canonicals reject here with
+    # candidates; the dispatch primitives re-resolve the exact name
+    # idempotently (verbatim match wins).
+    symbol = resolve_order_symbol(ctx, request.symbol, expected_contract_size=request.expected_contract_size)
     # MT5 pre-flight: symbol / volume / SL-TP geometry against the
     # live tick, before anything is sent. Pending kinds reuse the
     # structural validator inside trade_send_pending_order; market
@@ -351,7 +367,7 @@ def execute_v2_open_order(
     if request.order_kind == "market":
         reasons = validate_market_open_params(
             ctx,
-            symbol=request.symbol,
+            symbol=symbol,
             side=request.side,
             volume=request.volume,
             sl=request.sl,
@@ -362,25 +378,26 @@ def execute_v2_open_order(
                 ErrorCode.VALIDATION,
                 f"Structurally invalid market open: {', '.join(reasons)}",
                 http_status=422,
-                details={"reasons": reasons, "symbol": request.symbol},
+                details={"reasons": reasons, "symbol": symbol},
             )
     logger.info(
         "[V2_OPEN_ORDER] dispatching {} {} {} (schema_version={})",
         request.side,
         request.volume,
-        request.symbol,
+        symbol,
         negotiation.schema_version if negotiation else None,
     )
     if request.order_kind == "market":
         return market_order(
             ctx,
-            symbol=request.symbol,
+            symbol=symbol,
             side=request.side,
             volume=request.volume,
             sl=request.sl,
             tp=request.tp,
             deviation=request.deviation,
             comment=request.comment,
+            expected_contract_size=request.expected_contract_size,
         )
     pending_types = {"limit": "LIMIT", "stop": "STOP", "stop_limit": "STOP_LIMIT"}
     if request.price is None or request.price <= 0:
@@ -396,7 +413,7 @@ def execute_v2_open_order(
     return trade_send_pending_order(
         ctx,
         PendingOrderRequest(
-            symbol=request.symbol,
+            symbol=symbol,
             order_type=f"{request.side.upper()}_{pending_types[request.order_kind]}",
             volume=request.volume,
             price=request.price,
@@ -405,5 +422,6 @@ def execute_v2_open_order(
             tp=request.tp,
             expiration_utc=expiration_utc,
             comment=request.comment,
+            expected_contract_size=request.expected_contract_size,
         ),
     )

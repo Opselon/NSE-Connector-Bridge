@@ -9,7 +9,7 @@ defines no canonical format and no symbol-inventory sync channel).
 
 from __future__ import annotations
 
-from .canonical import normalize_canonical_id, parse_canonical_id
+from .canonical import canonical_preferred_contract_size, normalize_canonical_id, parse_canonical_id
 from .inventory import Availability, SymbolInventory, SymbolSource
 from .metadata import SymbolMetadata
 from .resolver import (
@@ -29,6 +29,7 @@ __all__ = [
     "SymbolMetadata",
     "SymbolResolver",
     "SymbolSource",
+    "canonical_preferred_contract_size",
     "differing_fields",
     "normalize_canonical_id",
     "parse_canonical_id",

@@ -21,6 +21,8 @@ from nse_bridge.mt5.driver import Mt5Driver
 from nse_bridge.realtime.bus import EventBus
 from nse_bridge.realtime.channel import ServerChannel
 from nse_bridge.server.chart import ChartService
+from nse_bridge.symbols.inventory import SymbolInventory
+from nse_bridge.symbols.resolver import SymbolResolver
 
 pytestmark = pytest.mark.unit
 
@@ -149,3 +151,86 @@ async def test_burst_allowance_then_drop_is_counted(tmp_path: Path):
     assert ch._chart_dropped == 1
     assert ch._outbound.total_queued == 2, "dropped frame must not queue"
     assert ctx.server_channel_state["chart_frames_dropped"] == 1
+
+
+async def test_chart_subscribe_poll_resolves_gold_alias(tmp_path: Path):
+    # Server subscribes canonical XAUUSD; broker names gold GOLD#.
+    # MT5 poll/fetch/ticks must use GOLD#, frames must echo XAUUSD.
+    from types import SimpleNamespace
+
+    calls = {"ensure": [], "candles": [], "ticks": []}
+    row = SimpleNamespace(
+        name="GOLD#",
+        currency_base="XAU",
+        currency_profit="USD",
+        trade_contract_size=100.0,
+        digits=2,
+        trade_tick_size=0.01,
+        trade_tick_value=1.0,
+        trade_mode=4,
+        trade_calc_mode=3,
+    )
+
+    class _Source:
+        def symbols_get(self):
+            return [row]
+
+        def symbol_info(self, name):
+            return row if name.upper() == row.name.upper() else None
+
+        def symbol_select(self, name, enable=True):
+            return True
+
+    def fetch_candles(symbol, timeframe, count, from_, to):
+        calls["candles"].append(symbol)
+        return [
+            {
+                "time": "2026-11-16T00:00:00",
+                "open": 2640.0,
+                "high": 2641.0,
+                "low": 2639.0,
+                "close": 2640.5,
+                "tick_volume": 100,
+            }
+        ]
+
+    def fetch_ticks(symbol, count, from_, to):
+        calls["ticks"].append(symbol)
+        return [{"time_ms": "2026-11-16T00:00:00.034", "bid": 2640.0, "ask": 2640.5}]
+
+    def ensure_market_watch(symbol):
+        calls["ensure"].append(symbol)
+
+    ch, _ctx, _chart = _make_channel(tmp_path)
+    ch._chart = ChartService(
+        fetch_candles=fetch_candles,
+        fetch_ticks=fetch_ticks,
+        ensure_market_watch=ensure_market_watch,
+        symbol_resolver=SymbolResolver(SymbolInventory(_Source())),
+    )
+    await ch._handle_server_message(
+        json.dumps(
+            {
+                "type": "chart.subscribe",
+                "subscription_id": "sub-gold",
+                "symbol": "XAUUSD",
+                "timeframe": "M5",
+                "include_ticks": True,
+            }
+        )
+    )
+    assert ch._outbound.total_queued == 0  # silent accept, no error frame
+    sub = ch._chart._subscriptions["sub-gold"]
+    assert sub.symbol == "XAUUSD"
+    assert sub.broker_symbol == "GOLD#"
+
+    await ch._poll_subscription(sub)
+    assert calls == {"ensure": ["GOLD#"], "candles": ["GOLD#"], "ticks": ["GOLD#"]}
+    data = await ch._outbound.get()
+    tick = await ch._outbound.get()
+    assert data["type"] == "chart.data"
+    assert data["symbol"] == "XAUUSD"
+    assert data["broker_symbol"] == "GOLD#"
+    assert tick["type"] == "chart.tick"
+    assert tick["symbol"] == "XAUUSD"
+    assert tick["broker_symbol"] == "GOLD#"
