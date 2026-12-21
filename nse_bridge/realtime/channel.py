@@ -170,6 +170,15 @@ CHART_BURST_WINDOW_S = 120.0
 #: drops are counted always, but the warning is emitted at most once
 #: per interval so a sustained overload cannot flood bridge.log.
 CHART_DROP_LOG_INTERVAL_S = 10.0
+#: Rate limit for subscription-poll tick warnings (empty tick fetch,
+#: tick fetch error, budget-headroom skip): the first occurrence
+#: warns immediately, repeats inside the interval are counted and
+#: reported with the next warning — a persistent empty-tick state
+#: (market closed all weekend, 20 subscriptions polling) must be
+#: visible in bridge.log without flooding it. Never silent: the
+#: 2026-12-21 spread starvation was invisible precisely because
+#: every layer swallowed the empty tick result.
+CHART_TICK_WARN_INTERVAL_S = 60.0
 
 
 def backoff_delay(
@@ -378,6 +387,16 @@ class _OutboundQueue:
             if self._charts:
                 dropped = self._charts.popleft()
                 self._forget_chart(dropped)
+                # Never silent (a dropped chart.tick frame starves
+                # the server spread check): same warning put_result
+                # emits for the identical drop.
+                logger.warning(
+                    "[CHANNEL] outbound full — dropped oldest chart frame "
+                    "(type={}, symbol={}, subscription_id={}) to make room for a newer chart frame",
+                    dropped.get("type"),
+                    dropped.get("symbol"),
+                    dropped.get("subscription_id"),
+                )
                 self._charts.append(frame)
                 self._item_ready.set()
                 return True
@@ -488,6 +507,11 @@ class ServerChannel:
         self._chart_coalesced = 0
         self._chart_dropped_since_log = 0
         self._chart_last_drop_log_at = 0.0
+        # Subscription-poll tick warnings, throttled (see
+        # CHART_TICK_WARN_INTERVAL_S): last warn time + suppressed
+        # count since, per warning kind.
+        self._chart_tick_warn_at: dict[str, float] = {}
+        self._chart_tick_warn_suppressed: dict[str, int] = {}
         # Fix 8 (heartbeat RTT): timing of the last WS heartbeat SENT,
         # so a server echo of sent_at_ms / client_time can be turned
         # into rtt_ms. _last_rtt_ms is None until such an echo arrives
@@ -1485,6 +1509,28 @@ class ServerChannel:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("[POLICY] policy evaluation failed: {}", type(exc).__name__)
 
+    def _warn_chart_tick(self, kind: str, message: str, *args: Any) -> None:
+        """WARN a subscription-poll tick problem, throttled per kind.
+
+        First occurrence warns immediately; repeats within
+        ``CHART_TICK_WARN_INTERVAL_S`` are counted and reported with
+        the next warning. The drop/empty/error itself is never
+        silent — only its log repetition is bounded.
+        """
+        now = time.monotonic()
+        last = self._chart_tick_warn_at.get(kind, 0.0)
+        if last and now - last < CHART_TICK_WARN_INTERVAL_S:
+            self._chart_tick_warn_suppressed[kind] = self._chart_tick_warn_suppressed.get(kind, 0) + 1
+            return
+        suppressed = self._chart_tick_warn_suppressed.pop(kind, 0)
+        self._chart_tick_warn_at[kind] = now
+        if suppressed:
+            logger.warning(
+                message + " ({} more suppressed in the last {:.0f}s)", *args, suppressed, CHART_TICK_WARN_INTERVAL_S
+            )
+        else:
+            logger.warning(message, *args)
+
     async def _poll_subscription(self, sub: Any) -> None:
         if self._chart is None:
             return
@@ -1492,6 +1538,15 @@ class ServerChannel:
         # chart.request warmups aren't choked by background subscription polls.
         limiter = self._chart.rate_limiter
         if limiter.used >= max(1, limiter.limit - 10):
+            self._warn_chart_tick(
+                "budget_headroom",
+                "[CHANNEL] subscription poll skipped for {} (id {}) — chart budget headroom "
+                "reserved for chart.request ({} / {} frames used); no chart.data/chart.tick this cycle",
+                sub.symbol,
+                str(sub.subscription_id)[:8],
+                limiter.used,
+                limiter.limit,
+            )
             return
         # MT5 sees the exact broker name resolved at subscribe time;
         # frames keep echoing the requested (canonical) symbol.
@@ -1518,42 +1573,64 @@ class ServerChannel:
             self._enqueue_chart(frame)
             return
         delta = self._chart.build_delta(sub, candles)
-        if not delta:
-            return
-        # No would_allow() pre-check here: _enqueue_chart is the single
-        # choke point (§17.1.3) — it applies the sustained budget, the
-        # connect burst, coalescing, and the rate-limited drop log.
-        # The old pre-check sent a rate_limited error frame instead of
-        # the data, and that error frame was then dropped by the same
-        # exhausted budget in _enqueue_chart anyway, so the server saw
-        # nothing either way; the data frame now gets its chance at
-        # the burst allowance instead of being pre-empted.
-        data = build_chart_data_frame(
-            request_id=None,
-            subscription_id=sub.subscription_id,
-            symbol=sub.symbol,
-            timeframe=sub.timeframe,
-            candles=delta,
-            broker_time=delta[-1]["time"],
-            broker_symbol=broker_symbol,
-        )
-        self._enqueue_chart(data)
+        if delta:
+            # No would_allow() pre-check here: _enqueue_chart is the single
+            # choke point (§17.1.3) — it applies the sustained budget, the
+            # connect burst, coalescing, and the rate-limited drop log.
+            # The old pre-check sent a rate_limited error frame instead of
+            # the data, and that error frame was then dropped by the same
+            # exhausted budget in _enqueue_chart anyway, so the server saw
+            # nothing either way; the data frame now gets its chance at
+            # the burst allowance instead of being pre-empted.
+            data = build_chart_data_frame(
+                request_id=None,
+                subscription_id=sub.subscription_id,
+                symbol=sub.symbol,
+                timeframe=sub.timeframe,
+                candles=delta,
+                broker_time=delta[-1]["time"],
+                broker_symbol=broker_symbol,
+            )
+            self._enqueue_chart(data)
+        # Ticks are fetched even when the candle delta is empty: the
+        # tick frame carries spread/freshness, which the server
+        # needs every cycle regardless of candle movement. The old
+        # early return on an empty delta silently dropped the tick
+        # frame for that cycle.
         if sub.include_ticks and self._chart.fetch_ticks is not None:
             try:
                 ticks = await run_in_threadpool(self._chart.fetch_ticks, broker_symbol, 100, None, None)
-            except ChartError:
-                return
-            if ticks:
-                self._enqueue_chart(
-                    build_chart_tick_frame(
-                        subscription_id=sub.subscription_id,
-                        request_id=None,
-                        symbol=sub.symbol,
-                        ticks=ticks,
-                        broker_time=ticks[-1]["time_ms"],
-                        broker_symbol=broker_symbol,
-                    )
+            except ChartError as exc:
+                self._warn_chart_tick(
+                    "tick_fetch_error",
+                    "[CHANNEL] tick fetch failed for {} (broker {}, id {}): {} — {} — no chart.tick frame this cycle",
+                    sub.symbol,
+                    broker_symbol,
+                    str(sub.subscription_id)[:8],
+                    exc.code,
+                    exc.message,
                 )
+                return
+            if not ticks:
+                self._warn_chart_tick(
+                    "tick_empty",
+                    "[CHANNEL] tick fetch empty for {} (broker {}, id {}) "
+                    "— no chart.tick frame this cycle; server spread check will see no fresh tick",
+                    sub.symbol,
+                    broker_symbol,
+                    str(sub.subscription_id)[:8],
+                )
+                return
+            self._enqueue_chart(
+                build_chart_tick_frame(
+                    subscription_id=sub.subscription_id,
+                    request_id=None,
+                    symbol=sub.symbol,
+                    ticks=ticks,
+                    broker_time=ticks[-1]["time_ms"],
+                    broker_symbol=broker_symbol,
+                )
+            )
 
     # ------------------------------------------------------------------
     def _enqueue_result(self, result: dict[str, Any]) -> None:
