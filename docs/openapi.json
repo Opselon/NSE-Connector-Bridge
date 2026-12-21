@@ -2578,7 +2578,7 @@
           "charts"
         ],
         "summary": "[38] Get Tick History",
-        "description": "Tick history via copy_ticks_from (count mode) or copy_ticks_range (from/to mode).",
+        "description": "Most recent ticks via copy_ticks_range ending at broker-now (count mode, symbol_info_tick fallback) or an explicit from/to range. Returned ticks are ascending, bid/ask > 0, at most count (the latest ones).",
         "operationId": "get_chart_ticks_history",
         "requestBody": {
           "content": {

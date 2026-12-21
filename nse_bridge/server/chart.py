@@ -181,6 +181,20 @@ def broker_time_str(epoch_s: float, offset_minutes: int = 0, *, millis: bool = F
     time the contract requires (e.g. ``"2026-11-16T00:00:00"`` for
     candles, ``"2026-11-16T19:53:00.034"`` for ticks) — never
     re-localized to UTC.
+
+    Tick ``time_ms`` and candle ``time`` MUST stay on this single
+    construction (ticks only add ``millis=True``): the server parses
+    both with the same broker-time parser, and ``broker_time`` on a
+    ``chart.tick`` frame is the last tick's ``time_ms`` verbatim, so
+    any format drift between the two would make ticks unparseable
+    or inconsistent with the candles they accompany while candles
+    keep working. Do not "fix" the format here in isolation — a
+    convention change is a contract change covering candles, ticks
+    and ``broker_time`` together. (Verified 2026-12-21 against the
+    live path: candle frames built by this function are accepted
+    and stored by the server; tick frames use the identical string
+    shape, so the tick starvation that day was the empty fetch in
+    ``engine.charts``, not ``time_ms`` construction.)
     """
     dt = datetime.fromtimestamp(epoch_s, tz=UTC) + timedelta(minutes=offset_minutes)
     return dt.isoformat(timespec="milliseconds" if millis else "seconds")
@@ -783,7 +797,12 @@ def bind_mt5_fetchers(ctx: Any) -> tuple[Callable, Callable, Callable]:
     from ..engine.charts import ChartHistoryRequest, TicksHistoryRequest, get_chart_history, get_chart_ticks_history
     from ..mt5.driver import MT5_PRIORITY_BACKGROUND, mt5_priority_scope
 
-    offset = ctx.settings.broker_utc_offset_minutes
+    # The broker offset is read LIVE on every fetch, never captured
+    # here: driver offset detection updates
+    # ``settings.broker_utc_offset_minutes`` after connect, and a
+    # bind-time snapshot would keep stamping candle/tick strings
+    # with the stale offset while the engine fetches windows with
+    # the measured one.
 
     def ensure_market_watch(symbol: str) -> None:
         ctx.driver.ensure_connected()
@@ -836,6 +855,7 @@ def bind_mt5_fetchers(ctx: Any) -> tuple[Callable, Callable, Callable]:
                 retryable=True,
             ) from exc
         candles: list[dict[str, Any]] = []
+        offset = ctx.settings.broker_utc_offset_minutes  # live, see bind note above
         for bar in result.get("bars", []):
             candle = {
                 "time": broker_time_str(float(bar["time"]), offset),
@@ -870,6 +890,7 @@ def bind_mt5_fetchers(ctx: Any) -> tuple[Callable, Callable, Callable]:
                 retryable=True,
             ) from exc
         ticks: list[dict[str, Any]] = []
+        offset = ctx.settings.broker_utc_offset_minutes  # live, see bind note above
         for tick in result.get("ticks", []):
             msc = tick.get("time_msc") or 0
             ticks.append(
