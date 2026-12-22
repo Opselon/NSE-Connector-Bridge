@@ -135,27 +135,71 @@ async def tick_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Event) ->
             pass
 
 
+async def account_poll_once(ctx: BridgeContext, bus: EventBus, *, _after_heal: bool = False) -> bool:
+    """One account-poll iteration. Returns True on a good snapshot.
+
+    Failure handling is the 2026-12-22 frozen-incident fix: a failed
+    account probe (``account_info()`` None while IPC stays up = the
+    terminal lost its broker link) is counted and logged at WARNING
+    (throttled repeats, never debug-swallowed — the old debug swallow
+    hid a >20000 s account-sync outage), and at the consecutive-
+    failure threshold a backoff-gated reconnect heal runs
+    (:mod:`nse_bridge.engine.broker_heal`). A failed heal that left
+    IPC disconnected is retried from here once its backoff elapses;
+    a clean manual disconnect (no failure streak) is never fought.
+    """
+    from ..engine.broker_heal import get_tracker, perform_heal
+    from ..engine.common import account_info_model
+
+    tracker = get_tracker(ctx)
+    if not ctx.driver.connected:
+        if tracker.heal_due():
+            logger.warning("[STREAM] account poll: driver disconnected after failed heal — retrying heal")
+            healed = await run_in_threadpool(perform_heal, ctx, "account poller retry after failed heal")
+            # Resume the account batch in this same cycle, not one
+            # interval later, when the heal proved the broker back.
+            return await account_poll_once(ctx, bus, _after_heal=True) if healed else False
+        return False
+    try:
+        acc = await run_in_threadpool(account_info_model, ctx)
+    except Exception as exc:  # noqa: BLE001 — a poller must never die on a stray MT5 error
+        decision = tracker.record_failure(f"account poll failed: {type(exc).__name__}: {exc}")
+        if decision.should_warn:
+            logger.warning(
+                "[STREAM] account poll failed ({} consecutive): {}: {} — account sync batch NOT flowing",
+                decision.consecutive_failures,
+                type(exc).__name__,
+                exc,
+            )
+        if decision.should_heal and not _after_heal:
+            healed = await run_in_threadpool(
+                perform_heal, ctx, f"{decision.consecutive_failures} consecutive account poll failures"
+            )
+            return await account_poll_once(ctx, bus, _after_heal=True) if healed else False
+        return False
+    tracker.record_success()
+    bus.publish("account_update", acc.model_dump())
+    sync_engine = getattr(ctx, "sync_engine", None)
+    if sync_engine is not None:
+        items = sync_engine.account_items(acc, ctx.driver.connection_state_dict())
+        sync_engine.enqueue("account", items)
+    return True
+
+
 async def account_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Event) -> None:
     """Push account snapshots at the configured interval.
 
     The snapshot goes to the local dashboard bus AND — as a §3.3
     ``account`` sync batch — to the server via the sync engine (the
     old ``account_update`` server frame no longer exists in v1).
+    Failures warn + heal via :func:`account_poll_once`.
     """
-    from ..engine.common import account_info_model
-
     interval = max(0.2, ctx.settings.stream_account_interval_ms / 1000.0)
     while not stop.is_set():
         try:
-            if ctx.driver.connected:
-                acc = await run_in_threadpool(account_info_model, ctx)
-                bus.publish("account_update", acc.model_dump())
-                sync_engine = getattr(ctx, "sync_engine", None)
-                if sync_engine is not None:
-                    items = sync_engine.account_items(acc, ctx.driver.connection_state_dict())
-                    sync_engine.enqueue("account", items)
+            await account_poll_once(ctx, bus)
         except Exception as exc:  # noqa: BLE001 — a poller must never die on a stray MT5 error
-            logger.debug("[STREAM] account poll skipped: {}", exc)
+            logger.warning("[STREAM] account poll iteration failed: {}: {}", type(exc).__name__, exc)
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
         except TimeoutError:
@@ -310,6 +354,13 @@ async def status_poller(ctx: BridgeContext, bus: EventBus, stop: asyncio.Event) 
                         "uptime_seconds": round(ctx.uptime_s, 1),
                         "mt5_state": ctx.driver.connection_state_dict()["state"],
                         "mt5_connected": ctx.driver.connected,
+                        # IPC-up is not broker-up (2026-12-22): the
+                        # dashboard status carries the broker link
+                        # and the account-failure streak explicitly.
+                        "broker_connected": getattr(ctx.driver, "broker_connected", None),
+                        "account_consecutive_failures": getattr(
+                            getattr(ctx, "broker_heal_tracker", None), "consecutive_failures", 0
+                        ),
                         "subscriptions": len(ctx.subscriptions.snapshot()),
                         "server_channel": ctx.server_channel_state,
                         "pid": os.getpid(),

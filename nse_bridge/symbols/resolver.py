@@ -190,8 +190,18 @@ class SymbolResolver:
         """
         snapshot = self._inventory.refresh()
         with self._lock:
-            self._snapshot = list(snapshot)
-            self._snapshot_at = self._clock()
+            # An EMPTY snapshot is never cached: no broker offers zero
+            # symbols, so empty means the terminal's broker link is
+            # down (2026-12-22: symbols_get() empty -> XAUUSD
+            # not_found for the whole 300 s TTL even after recovery).
+            # Leaving the cache empty forces the next resolve to
+            # re-read the inventory.
+            if snapshot:
+                self._snapshot = list(snapshot)
+                self._snapshot_at = self._clock()
+            else:
+                self._snapshot = None
+                self._snapshot_at = None
 
     def invalidate(self) -> None:
         """Drop the cached snapshot WITHOUT an MT5 call.
@@ -205,6 +215,10 @@ class SymbolResolver:
         with self._lock:
             self._snapshot = None
             self._snapshot_at = None
+        # The inventory snapshot goes too: GUI/list reads share it,
+        # and a pre-heal (possibly empty) inventory must not survive
+        # the reconnect that invalidated this resolver.
+        self._inventory.invalidate()
 
     def cache_state(self) -> dict[str, Any]:
         """Cache diagnostics (for tests, diagnostics, GUI)."""
@@ -233,9 +247,13 @@ class SymbolResolver:
         # replace, which refresh() then rebuilds from live data.
         snapshot = self._inventory.refresh()
         with self._lock:
-            self._snapshot = list(snapshot)
-            self._snapshot_at = self._clock()
-            return list(self._snapshot)
+            if snapshot:  # empty = broker link down; never cache it (see refresh)
+                self._snapshot = list(snapshot)
+                self._snapshot_at = self._clock()
+            else:
+                self._snapshot = None
+                self._snapshot_at = None
+            return list(snapshot)
 
     # -- candidate search ----------------------------------------------
     def _find_candidates(self, requested: str) -> tuple[str | None, list[SymbolMetadata]]:

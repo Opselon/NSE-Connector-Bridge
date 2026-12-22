@@ -156,8 +156,18 @@ def get_bridge_health(ctx: BridgeContext, params: None) -> dict[str, Any]:
         sync_pending = sync_engine.pending_count() if sync_engine is not None else None
     except Exception:  # noqa: BLE001 — a failing probe degrades to None, never fails health
         sync_pending = None
+    heal_tracker = getattr(ctx, "broker_heal_tracker", None)
     checks = {
         "mt5_connected": mt5_ok,
+        # IPC attach vs terminal→broker link, separately (2026-12-22):
+        # mt5_connected above already requires both; these name which
+        # half is down and how long the account probe has been failing.
+        "mt5_ipc_connected": ctx.driver.connected,
+        "broker_connected": bool(terminal.get("connected", False))
+        if terminal
+        else getattr(ctx.driver, "broker_connected", None),
+        "account_consecutive_failures": heal_tracker.consecutive_failures if heal_tracker is not None else 0,
+        "broker_heal_attempts": heal_tracker.heal_attempts if heal_tracker is not None else 0,
         "total_mt5_calls": total_calls,
         "total_mt5_failures": total_fail,
         "mt5_error_rate": round(error_rate, 4),

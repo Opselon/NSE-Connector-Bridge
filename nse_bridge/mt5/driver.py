@@ -735,6 +735,13 @@ class Mt5Driver:
         self._thread = threading.Thread(name="mt5-worker", target=self._work, daemon=True)
         self._mt5: Any = None
         self._connected = False
+        #: Terminal→broker link state, distinct from ``_connected``
+        #: (IPC attach only). True/False once probed
+        #: (terminal_info().connected / account_info presence),
+        #: None when never probed. The 2026-12-22 frozen incident
+        #: was IPC-up + broker-down for hours while every surface
+        #: reported connected; health/status must read THIS.
+        self._broker_connected: bool | None = None
         #: Generation counter for the terminal connection (P1-4): bumped
         #: on every successful connect, so per-context caches keyed on
         #: it (see ``TerminalValueCache``) invalidate on reconnect.
@@ -967,6 +974,31 @@ class Mt5Driver:
         return self._connected
 
     @property
+    def broker_connected(self) -> bool | None:
+        """Last proven terminal→broker link state (None = unprobed).
+
+        ``connected`` alone only proves the IPC attach; a terminal
+        that lost its broker link keeps IPC up while account_info()
+        returns None and symbols_get() comes back empty.
+        """
+        return self._broker_connected
+
+    def note_broker_disconnected(self, detail: str) -> None:
+        """Record broker-link-down evidence (account_info None /
+        terminal_info().connected False) even while IPC stays up."""
+        self._broker_connected = False
+        if self._connected and self._state != "TERMINAL_ERROR":
+            self._set_state("TERMINAL_ERROR", f"terminal reports disconnected from broker: {detail}")
+
+    def note_broker_connected(self) -> None:
+        """Record broker-link-up evidence; heal a TERMINAL_ERROR
+        state that a transient broker drop caused."""
+        self._broker_connected = True
+        if self._connected and self._state == "TERMINAL_ERROR":
+            self._set_state("CONNECTED", "terminal link recovered (account probe)")
+            logger.info("[MT5] terminal→broker link recovered — state restored to CONNECTED")
+
+    @property
     def connection_epoch(self) -> int:
         """Generational counter, bumped on every successful (re)connect.
 
@@ -1006,6 +1038,7 @@ class Mt5Driver:
             "detail": self._state_detail,
             "since": self._state_since.isoformat(),
             "connected": self._connected,
+            "broker_connected": self._broker_connected,
             # Honest capability gate (v1.3.0): on a platform that cannot
             # load the IPC driver (and without a configured Wine Python proxy),
             # the derived code is MT5_WINDOWS_REQUIRED whenever no more
@@ -1087,6 +1120,7 @@ class Mt5Driver:
 
         if not connected:
             self._connected = False
+            self._broker_connected = False
             # last_error() may return None (A4) — never index it blindly.
             if last_err:
                 self._last_error = {
@@ -1131,6 +1165,7 @@ class Mt5Driver:
                 "itself; the bridge never asks for your MT5 password."
             )
             self._connected = False
+            self._broker_connected = False
             self._diagnostic_code = "MT5_ACCOUNT_NOT_READY"
             self._last_error = {"code": None, "message": detail}
             self._set_state("AUTH_ERROR", detail)
@@ -1148,6 +1183,7 @@ class Mt5Driver:
             if actual is not None and int(actual) != int(s.mt5_login):
                 mt5.shutdown()
                 self._connected = False
+                self._broker_connected = False
                 detail = f"account mismatch: expected {s.mt5_login}, got {actual}"
                 self._last_error = {"code": None, "message": detail}
                 self._set_state("AUTH_ERROR", detail)
@@ -1156,7 +1192,18 @@ class Mt5Driver:
 
         self._connected = True
         self._connection_epoch += 1
-        self._set_state("CONNECTED", "connected")
+        # IPC attached + account present, but the terminal may still
+        # report its broker link down (the frozen state): state and
+        # broker_connected must say so, never a bare CONNECTED.
+        self._broker_connected = bool(getattr(term_info, "connected", False)) if term_info else None
+        if self._broker_connected is False:
+            self._set_state("TERMINAL_ERROR", "terminal reports disconnected from broker")
+            logger.warning(
+                "[MT5_CONNECT] IPC attached and account present, but terminal reports "
+                "broker disconnected — account sync will not flow until the link recovers"
+            )
+        else:
+            self._set_state("CONNECTED", "connected")
         self._detect_broker_offset(mt5)
         logger.info(
             "Successfully connected to MT5 terminal process (pkg={} terminal={}).",
@@ -1171,6 +1218,7 @@ class Mt5Driver:
             "diagnostic_code": None,
             "terminal_name": term_ver,
             "terminal_connected": bool(getattr(term_info, "connected", False)) if term_info else None,
+            "broker_connected": self._broker_connected,
         }
 
     def _detect_broker_offset(self, mt5: Any) -> None:
@@ -1267,18 +1315,33 @@ class Mt5Driver:
             self._mt5.close()
             self._mt5 = None
         self._connected = False
+        self._broker_connected = None
         self._set_state("DISCONNECTED", "disconnected")
         return {"ok": True, "state": self._state}
 
     def refresh_terminal(self) -> dict[str, Any] | None:
-        """Live liveness probe: terminal_info().connected updates the state."""
+        """Live liveness probe: terminal_info().connected updates the state.
+
+        ``terminal_info()`` returning None while IPC is attached is
+        broker-link-down evidence, reported as ``connected: False``
+        (never as unknown): health must not read false-healthy in
+        exactly the frozen state this probe exists to expose.
+        Returns None only when IPC itself is down (nothing to probe)
+        or the probe raised (state left untouched).
+        """
         if not self._connected:
             return None
 
-        def job(mt5: Any) -> dict[str, Any] | None:
+        def job(mt5: Any) -> dict[str, Any]:
             raw = mt5.terminal_info()
             if raw is None:
-                return None
+                return {
+                    "connected": False,
+                    "name": None,
+                    "trade_allowed": False,
+                    "login": None,
+                    "detail": "terminal_info() returned None",
+                }
             return {
                 "connected": bool(getattr(raw, "connected", False)),
                 "name": getattr(raw, "name", None),
@@ -1291,7 +1354,7 @@ class Mt5Driver:
         except Exception:  # noqa: BLE001
             return None
         if info and not info["connected"]:
-            self._set_state("TERMINAL_ERROR", "terminal reports disconnected")
+            self.note_broker_disconnected(info.get("detail") or "terminal_info().connected is False")
         elif info and info["connected"] and self._state == "TERMINAL_ERROR":
             # Symmetric healing: a single transient probe flip used to
             # degrade the state permanently (nothing restored CONNECTED
@@ -1301,8 +1364,11 @@ class Mt5Driver:
             # live probe proving the terminal→broker link is up is
             # exactly the recovery evidence the degradation was waiting
             # for; restore and log it.
+            self._broker_connected = True
             self._set_state("CONNECTED", "terminal link recovered (live probe)")
             logger.info("[MT5] terminal→broker link recovered — state restored to CONNECTED")
+        elif info and info["connected"]:
+            self._broker_connected = True
         return info
 
     # ------------------------------------------------------------------
