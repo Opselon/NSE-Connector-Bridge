@@ -520,7 +520,9 @@ def create_app(ctx: BridgeContext) -> FastAPI:
         # unauthenticated: probing on every call let any local process
         # cheaply starve the serialized MT5 worker. Default is the
         # LIGHT probe — cached driver state only, broker_connected
-        # honestly ``None`` (unknown, never false-healthy) — and the
+        # from the driver's last proven broker-link state (the
+        # account poller / terminal probe keep it current; ``None``
+        # only when never probed, never false-healthy) — and the
         # full IPC probe is opt-in via /health?probe=full. ok/status
         # stay process liveness, not broker health; the authenticated
         # get_bridge_health command remains the authoritative check.
@@ -543,7 +545,7 @@ def create_app(ctx: BridgeContext) -> FastAPI:
             "status": "alive",
             "probe": probe_mode,
             "mt5_connected": ctx.driver.connected,
-            "broker_connected": broker["connected"] if broker else None,
+            "broker_connected": broker["connected"] if broker else getattr(ctx.driver, "broker_connected", None),
             "broker": broker,
             "server": {
                 "enrolment_state": enrolment_state,

@@ -805,10 +805,64 @@ class SyncEngine:
         Re-send an ``account`` batch and then ``positions`` (this is
         also the account-switch trigger path), then history from the
         checkpoint. Fresh sync, never merged across accounts.
+
+        Each step is independent (2026-12-22 frozen incident): an
+        account-step failure — ``account_info()`` None while IPC
+        stays up, i.e. the terminal lost its broker link — used to
+        abort the whole request silently, so positions/history never
+        ran either. Now it logs at WARNING, triggers the backoff-
+        gated broker heal, retries the account step once if the heal
+        proved the broker link back, and positions/history run
+        regardless of the account outcome.
         """
-        await self.send_account()
-        await self.send_positions()
-        await self.sync_history()
+        try:
+            await self.send_account()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — account failure must not abort positions/history
+            logger.warning(
+                "[SYNC] sync_request account step failed: {}: {} — triggering broker heal, positions/history still run",
+                type(exc).__name__,
+                exc,
+            )
+            healed = False
+            if self.ctx is not None:
+                try:
+                    from starlette.concurrency import run_in_threadpool
+
+                    from ..engine.broker_heal import heal_broker_connection
+
+                    healed = await run_in_threadpool(
+                        heal_broker_connection, self.ctx, "sync_request account step failed"
+                    )
+                except Exception as heal_exc:  # noqa: BLE001 — heal failure must not abort the request
+                    logger.warning(
+                        "[SYNC] broker heal after sync_request account failure raised: {}",
+                        type(heal_exc).__name__,
+                    )
+            if healed:
+                try:
+                    await self.send_account()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as retry_exc:  # noqa: BLE001 — one retry only; poller heal stays armed
+                    logger.warning(
+                        "[SYNC] sync_request account retry after heal failed: {}: {}",
+                        type(retry_exc).__name__,
+                        retry_exc,
+                    )
+        try:
+            await self.send_positions()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — positions failure must not abort history
+            logger.warning("[SYNC] sync_request positions step failed: {}: {}", type(exc).__name__, exc)
+        try:
+            await self.sync_history()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — history failure is logged, never propagated silently
+            logger.warning("[SYNC] sync_request history step failed: {}: {}", type(exc).__name__, exc)
 
     async def sync_history(self) -> dict[str, int]:
         """History backfill from the checkpoint to now (§3.3).

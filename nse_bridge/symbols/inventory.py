@@ -138,7 +138,12 @@ class SymbolInventory:
         self._rows_reported = None
 
     def _ensure_loaded(self) -> dict[str, SymbolMetadata]:
-        if self._index is None:
+        # An empty index is NOT a loaded inventory: no broker offers
+        # zero symbols, so empty means symbols_get() ran while the
+        # terminal's broker link was down (2026-12-22). Re-read on
+        # every access until symbols appear instead of serving the
+        # poisoned empty snapshot until a manual refresh.
+        if not self._index:
             self.refresh()
         assert self._index is not None  # refresh() sets it or raises
         return self._index

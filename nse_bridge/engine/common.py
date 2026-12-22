@@ -15,6 +15,7 @@ from loguru import logger
 from ..config import BridgeSettings
 from ..errors import BridgeError, ErrorCode
 from ..mt5.driver import Mt5Driver
+from .broker_heal import BrokerHealTracker
 
 
 class LogStore:
@@ -337,6 +338,12 @@ class BridgeContext:
     #: filling modes, shared by every engine caller on this context.
     #: See :class:`TerminalValueCache` for TTL / reconnect invalidation.
     ipc_cache: TerminalValueCache = field(default_factory=TerminalValueCache)
+    #: Broker-link failure/heal bookkeeping (2026-12-22 frozen
+    #: incident): consecutive account failures, heal backoff, last
+    #: proven broker-link state. Shared by the account poller, the
+    #: sync engine and the health surfaces — see
+    #: :mod:`nse_bridge.engine.broker_heal`.
+    broker_heal_tracker: BrokerHealTracker = field(default_factory=BrokerHealTracker)
     # Last validate-key snapshot (CONTRACT v1 §3.1), stored by the GUI
     # refresh action (POST /api/v1/account/validate-key) from the Phase 2
     # REST client. Server-resolved only (user_id, subscription,
@@ -406,10 +413,22 @@ def account_info_model(ctx: BridgeContext):
     def job(mt5: Any):
         raw = mt5.account_info()
         if raw is None:
+            # account_info None while IPC is attached = the terminal
+            # lost its broker link (2026-12-22 frozen incident).
+            # Record it on the driver immediately so health/status
+            # reflect broker-down even though driver.connected (IPC)
+            # stays True; the poller/sync heal path does the rest.
+            note = getattr(ctx.driver, "note_broker_disconnected", None)
+            if callable(note):
+                note("account_info() returned None")
             raise BridgeError(ErrorCode.MT5_CALL_FAILED, "account_info() returned None")
         return raw
 
-    return build_account_model(ctx.driver.run(job, op="account_info"))
+    model = build_account_model(ctx.driver.run(job, op="account_info"))
+    note_ok = getattr(ctx.driver, "note_broker_connected", None)
+    if callable(note_ok):
+        note_ok()
+    return model
 
 
 def get_symbol_resolver(ctx: BridgeContext):

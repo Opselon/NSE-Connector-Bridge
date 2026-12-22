@@ -10,8 +10,27 @@ from pydantic import BaseModel
 from ..errors import BridgeError, ErrorCode
 from ..mt5.types import TerminalInfoModel
 from ..mt5.types import f as _f
+from .broker_heal import get_tracker, invalidate_symbol_resolver
 from .common import BridgeContext, datetime_now_iso
 from .registry import command
+
+
+def _after_connect(ctx: BridgeContext, summary: dict[str, Any]) -> None:
+    """Post-(re)connect bookkeeping shared by connect/reconnect.
+
+    A successful attach invalidates the symbol-resolver cache (the
+    pre-connect inventory may be the empty snapshot taken while the
+    broker link was down) and, when the broker link is proven up,
+    clears the heal tracker's failure streak. IPC-up/broker-down
+    records the disconnect honestly instead of clearing it.
+    """
+    if not summary.get("ok"):
+        return
+    invalidate_symbol_resolver(ctx)
+    if summary.get("broker_connected") is False:
+        get_tracker(ctx).mark_broker_disconnected("terminal reports disconnected from broker after connect")
+    elif summary.get("broker_connected") is True:
+        get_tracker(ctx).record_success()
 
 
 class ConnectRequest(BaseModel):
@@ -94,6 +113,10 @@ def get_mt5_connection_status(ctx: BridgeContext, params: None) -> dict[str, Any
             "login": terminal_raw.get("login"),
         },
         "state": state["state"],
+        # IPC (driver.connected) vs terminal→broker link: both, so a
+        # frozen IPC-up/broker-down terminal never reads connected.
+        "mt5_connected": ctx.driver.connected,
+        "broker_connected": terminal_raw.get("connected", state.get("broker_connected")),
         "pkg_version": state.get("pkg_version"),
         "login": state.get("login"),
         # Structured MT5 diagnostic code (e.g. MT5_ACCOUNT_NOT_READY) +
@@ -139,10 +162,12 @@ def connect_mt5(ctx: BridgeContext, params: ConnectRequest | None) -> dict[str, 
     if changed:
         logger.info("[MT5_CONNECT] runtime overrides applied (login={})", p.login)
     summary = ctx.driver.connect()
+    _after_connect(ctx, summary)
     state = ctx.driver.connection_state_dict()
     return {
         "ok": summary.get("ok", False),
         "state": state["state"],
+        "broker_connected": state.get("broker_connected"),
         "pkg_version": summary.get("pkg_version"),
         "terminal_version": summary.get("terminal_version"),
         "login": summary.get("login"),
@@ -175,10 +200,12 @@ def disconnect_mt5(ctx: BridgeContext, params: None) -> dict[str, Any]:
 def reconnect_mt5(ctx: BridgeContext, params: None) -> dict[str, Any]:
     ctx.driver.disconnect()
     summary = ctx.driver.connect()
+    _after_connect(ctx, summary)
     state = ctx.driver.connection_state_dict()
     return {
         "ok": summary.get("ok", False),
         "state": state["state"],
+        "broker_connected": state.get("broker_connected"),
         "pkg_version": summary.get("pkg_version"),
         "terminal_version": summary.get("terminal_version"),
         "login": summary.get("login"),
