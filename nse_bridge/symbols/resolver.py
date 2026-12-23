@@ -19,11 +19,13 @@ Resolution rules (never guess)
 2. Otherwise the input must parse as a canonical ``BASE/QUOTE`` ID
    (see :mod:`nse_bridge.symbols.canonical`). Unparseable input →
    ``not_found``.
-3. Candidates are broker symbols whose normalized name equals
-   ``BASE+QUOTE`` or that core plus a broker suffix, AND whose
-   reported ``currency_base`` / ``currency_profit`` (when reported)
-   equal ``BASE`` / ``QUOTE``. A similar name with different
-   currencies is a different instrument, not a candidate.
+3. Candidates are broker symbols whose name matches the ONE regex
+   grammar in :mod:`nse_bridge.symbols.canonical` (optional broker
+   prefix/suffix tags around the ``BASE+QUOTE`` / alias / index-root
+   core — ``XAUUSDm``, ``mXAUUSD``, ``XAUUSD.pro``, ``GOLD#``), AND
+   whose reported ``currency_base`` / ``currency_profit`` (when
+   reported) equal ``BASE`` / ``QUOTE``. A similar name with
+   different currencies is a different instrument, not a candidate.
 4. One candidate → ``resolved``.
 5. Several candidates → ``ambiguous``, ALWAYS, unless the caller
    supplies ``expected`` metadata (e.g. ``{"contract_size": 100}``)
@@ -81,7 +83,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
+from loguru import logger
+
 from .canonical import (
+    broker_name_match_rule,
     broker_name_matches,
     canonical_base_for_broker_base,
     normalize_canonical_id,
@@ -168,6 +173,12 @@ class SymbolResolver:
         self._lock = threading.Lock()
         self._snapshot: list[SymbolMetadata] | None = None
         self._snapshot_at: float | None = None
+        #: Resolved-mapping cache, keyed by (requested, expected,
+        #: preferred). Valid only against the current inventory
+        #: snapshot — cleared whenever the snapshot is replaced or
+        #: invalidated, so a broker/inventory change can never serve
+        #: a stale mapping.
+        self._mapping_cache: dict[tuple[Any, ...], ResolutionResult] = {}
 
     @property
     def inventory(self) -> SymbolInventory:
@@ -202,6 +213,7 @@ class SymbolResolver:
             else:
                 self._snapshot = None
                 self._snapshot_at = None
+            self._mapping_cache.clear()
 
     def invalidate(self) -> None:
         """Drop the cached snapshot WITHOUT an MT5 call.
@@ -215,6 +227,7 @@ class SymbolResolver:
         with self._lock:
             self._snapshot = None
             self._snapshot_at = None
+            self._mapping_cache.clear()
         # The inventory snapshot goes too: GUI/list reads share it,
         # and a pre-heal (possibly empty) inventory must not survive
         # the reconnect that invalidated this resolver.
@@ -253,6 +266,7 @@ class SymbolResolver:
             else:
                 self._snapshot = None
                 self._snapshot_at = None
+            self._mapping_cache.clear()
             return list(snapshot)
 
     # -- candidate search ----------------------------------------------
@@ -291,7 +305,11 @@ class SymbolResolver:
             # different currencies is a different instrument. The
             # base comparison is alias-aware (a GOLD symbol may
             # report currency_base "GOLD").
-            if meta.currency_base is not None and canonical_base_for_broker_base(meta.currency_base) != base:
+            if (
+                meta.currency_base is not None
+                and not any(ch.isdigit() for ch in base)
+                and canonical_base_for_broker_base(meta.currency_base) != base
+            ):
                 continue
             if meta.currency_profit is not None and meta.currency_profit.upper() != quote:
                 continue
@@ -312,6 +330,56 @@ class SymbolResolver:
 
     # -- resolution ------------------------------------------------------
     def resolve(
+        self,
+        canonical_id: str,
+        expected: Mapping[str, Any] | None = None,
+        preferred: Mapping[str, Any] | None = None,
+    ) -> ResolutionResult:
+        """Resolve with mapping cache + one-line decision log.
+
+        Cache hits are valid only against the current inventory
+        snapshot (cleared on refresh/invalidate/reload). Every fresh
+        decision logs canonical → broker symbol + grammar rule at
+        INFO, or the fail-closed outcome with candidates at WARNING.
+        """
+        key = (
+            str(canonical_id).strip().upper(),
+            tuple(sorted((expected or {}).items())),
+            tuple(sorted((preferred or {}).items())),
+        )
+        with self._lock:
+            fresh = self._snapshot_at is not None and (self._clock() - self._snapshot_at) <= self._ttl_s
+            cached = self._mapping_cache.get(key) if fresh else None
+        if cached is not None:
+            return cached
+        result = self._resolve_uncached(canonical_id, expected=expected, preferred=preferred)
+        if result.status is ResolutionStatus.RESOLVED and result.exact_symbol:
+            parsed = parse_canonical_id(result.canonical_id or "")
+            rule = (
+                broker_name_match_rule(result.exact_symbol, parsed[0], parsed[1]) if parsed is not None else "verbatim"
+            )
+            logger.info(
+                "symbol resolved canonical={} broker={} rule={}",
+                result.canonical_id or result.requested,
+                result.exact_symbol,
+                rule or "verbatim",
+            )
+        else:
+            logger.warning(
+                "symbol {} canonical={} candidates={} reason={}",
+                result.status.value,
+                result.canonical_id or result.requested,
+                [c.name for c in result.candidates],
+                result.reason,
+            )
+        with self._lock:
+            # Only cache against a live snapshot; a not_found from an
+            # empty (broker-link-down) inventory must never stick.
+            if self._snapshot:
+                self._mapping_cache[key] = result
+        return result
+
+    def _resolve_uncached(
         self,
         canonical_id: str,
         expected: Mapping[str, Any] | None = None,

@@ -659,3 +659,130 @@ def test_canonical_preferred_contract_size_known_standards_only():
     assert canonical_preferred_contract_size("GOLD#") is None
     assert canonical_preferred_contract_size("") is None
     assert canonical_preferred_contract_size(None) is None
+
+
+# ----------------------------------------------------------------------
+# regex grammar: broker variants resolve generically, wrong instruments
+# never match (one grammar, no per-broker rewrites)
+# ----------------------------------------------------------------------
+@pytest.mark.parametrize(
+    "broker_name,base,quote",
+    [
+        # gold spellings brokers actually use
+        ("XAUUSD", "XAU", "USD"),
+        ("XAUUSDm", "XAU", "USD"),
+        ("XAUUSD.m", "XAU", "USD"),
+        ("XAUUSD.pro", "XAU", "USD"),
+        ("XAUUSD-ECN", "XAU", "USD"),
+        ("XAUUSD_i", "XAU", "USD"),
+        ("GOLD", "XAU", "USD"),
+        ("GOLDm", "XAU", "USD"),
+        ("GOLD#", "XAU", "USD"),
+        ("GOLDUSD", "XAU", "USD"),
+        ("XAU/USD", "XAU", "USD"),
+        ("mXAUUSD", "XAU", "USD"),
+        ("XAUUSD#", "XAU", "USD"),
+        ("XAUUSD.raw", "XAU", "USD"),
+        ("XAUUSDc", "XAU", "USD"),
+        ("XAUUSDz", "XAU", "USD"),
+        ("XAUUSD.r", "XAU", "USD"),
+        ("XAUUSD+", "XAU", "USD"),
+        ("XAUUSDPRO", "XAU", "USD"),
+        ("XAUUSDmicro", "XAU", "USD"),
+        ("FX_XAUUSD", "XAU", "USD"),
+        ("xauusd", "XAU", "USD"),
+        # silver alias + variants
+        ("SILVER", "XAG", "USD"),
+        ("SILVERm", "XAG", "USD"),
+        ("XAGUSD.pro", "XAG", "USD"),
+        # FX pairs
+        ("EURUSDm", "EUR", "USD"),
+        ("EURUSD.ecn", "EUR", "USD"),
+        ("mGBPJPY", "GBP", "JPY"),
+        ("USDCHF_i", "USD", "CHF"),
+        # crypto
+        ("BTCUSD", "BTC", "USD"),
+        ("BTC/USD", "BTC", "USD"),
+        ("ETHUSD.pro", "ETH", "USD"),
+        # indices: bare digit root, affixed, root+quote
+        ("US30", "US30", "USD"),
+        ("US30.cash", "US30", "USD"),
+        ("US30USD", "US30", "USD"),
+        ("SPX500", "SPX500", "USD"),
+        ("NAS100m", "NAS100", "USD"),
+    ],
+)
+def test_broker_name_grammar_accepts_variants(broker_name, base, quote):
+    assert broker_name_matches(broker_name, base, quote)
+
+
+@pytest.mark.parametrize(
+    "broker_name,base,quote",
+    [
+        ("XAUEUR", "XAU", "USD"),  # gold in EUR is not gold in USD
+        ("XAUUSDEUR", "XAU", "USD"),  # attached unknown tail = other instrument
+        ("XAUJPY", "XAU", "USD"),
+        ("XAGUSD", "XAU", "USD"),
+        ("EURUSD", "XAU", "USD"),
+        ("XAUUSD2024", "XAU", "USD"),  # dated future, not a suffix
+        ("XAUUSDFUTURES", "XAU", "USD"),
+        ("GOLD", "XAG", "USD"),
+        ("SILVER", "XAU", "USD"),
+        ("US30", "SPX500", "USD"),
+        ("BTCUSD", "ETH", "USD"),
+        ("EURGBP", "EUR", "USD"),
+    ],
+)
+def test_broker_name_grammar_rejects_wrong_instruments(broker_name, base, quote):
+    assert not broker_name_matches(broker_name, base, quote)
+
+
+def test_parse_canonical_id_metal_aliases():
+    assert parse_canonical_id("GOLD") == ("XAU", "USD")
+    assert parse_canonical_id("GOLDUSD") == ("XAU", "USD")
+    assert parse_canonical_id("silver") == ("XAG", "USD")
+    assert parse_canonical_id("SILVER/USD") == ("XAG", "USD")
+
+
+def test_resolve_prefix_and_alias_variants_from_inventory():
+    resolver, _ = _resolver(
+        _row("mXAUUSD", currency_base="XAU", currency_profit="USD", trade_contract_size=100.0),
+        _row("SILVER", currency_base="SILVER", currency_profit="USD", trade_contract_size=5000.0),
+        _row("US30.cash", currency_base="USD", currency_profit="USD", trade_contract_size=1.0),
+    )
+    assert resolver.resolve("XAU/USD").exact_symbol == "mXAUUSD"
+    assert resolver.resolve("XAG/USD").exact_symbol == "SILVER"
+    assert resolver.resolve("US30/USD").exact_symbol == "US30.cash"
+
+
+def test_resolve_ambiguous_variants_fail_closed_never_pick():
+    # Standard + mini gold side by side: no expected metadata on the
+    # order path -> ambiguous with both candidates, never a guess.
+    resolver, _ = _resolver(
+        _row("XAUUSD", currency_base="XAU", currency_profit="USD", trade_contract_size=100.0),
+        _row("XAUUSDm", currency_base="XAU", currency_profit="USD", trade_contract_size=10.0),
+    )
+    result = resolver.resolve("XAUUSD")
+    # Verbatim XAUUSD exists, so the exact name wins for that input...
+    assert result.exact_symbol == "XAUUSD"
+    # ...but the canonical slash form sees both and fails closed.
+    result = resolver.resolve("XAU/USD")
+    assert result.status is ResolutionStatus.AMBIGUOUS
+    assert {c.name for c in result.candidates} == {"XAUUSD", "XAUUSDm"}
+    # Contract-size metadata distinguishes them deterministically.
+    assert resolver.resolve("XAU/USD", expected={"contract_size": 100}).exact_symbol == "XAUUSD"
+    assert resolver.resolve("XAU/USD", expected={"contract_size": 10}).exact_symbol == "XAUUSDm"
+
+
+def test_resolve_mapping_cache_invalidated_with_inventory():
+    resolver, source = _resolver(
+        _row("XAUUSDm", currency_base="XAU", currency_profit="USD", trade_contract_size=10.0),
+    )
+    assert resolver.resolve("XAU/USD").exact_symbol == "XAUUSDm"
+    calls = source.symbols_get_calls
+    assert resolver.resolve("XAU/USD").exact_symbol == "XAUUSDm"
+    assert source.symbols_get_calls == calls  # cache hit, no MT5 re-read
+    # Broker inventory changes -> invalidate -> stale mapping never served.
+    source.rows = [_row("GOLD#", currency_base="GOLD", currency_profit="USD", trade_contract_size=100.0)]
+    resolver.invalidate()
+    assert resolver.resolve("XAU/USD").exact_symbol == "GOLD#"

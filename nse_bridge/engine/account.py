@@ -54,8 +54,8 @@ class TradingPermissionsResponse(BaseModel):
     trade_mode: int | None = None
     trade_mode_label: str | None = None
     terminal_trade_allowed: bool | None = None
-    #: Account margin mode (MT5 ``margin_mode``): 0 netting, 1 hedging,
-    #: 2 exchange. NOT the stop-out mode (``margin_so_mode``) — an
+    #: Account margin mode (MT5 ``margin_mode``): 0 netting, 1 exchange,
+    #: 2 hedging. NOT the stop-out mode (``margin_so_mode``) — an
     #: earlier build returned the stop-out mode here (fixed in C2).
     margin_mode: int | None = None
     margin_mode_label: str | None = None

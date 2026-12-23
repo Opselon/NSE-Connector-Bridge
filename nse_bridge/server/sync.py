@@ -1031,6 +1031,11 @@ class SyncEngine:
             "swap": getattr(acc, "swap", None),
             "commission": getattr(acc, "commission", None),
             "credit": acc.credit,
+            # Raw MT5 ENUM_ACCOUNT_MARGIN_MODE (0 netting, 1 exchange,
+            # 2 hedging) — data only; the server decides what it
+            # permits (hedge proof gate). None when unreported, never
+            # invented: the server treats absent as Unknown/fail-closed.
+            "margin_mode": getattr(acc, "margin_mode", None),
         }
         trade_mode = {0: "demo", 1: "contest", 2: "live"}.get(raw_mode) if raw_mode is not None else None
         if trade_mode is not None:
