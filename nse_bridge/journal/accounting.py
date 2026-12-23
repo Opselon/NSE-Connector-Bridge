@@ -71,6 +71,7 @@ ACCOUNT_FIELD_PROVENANCE: dict[str, str] = {
     "swap": MT5_SUPPLIED,
     "commission": MT5_SUPPLIED,
     "credit": MT5_SUPPLIED,
+    "margin_mode": MT5_SUPPLIED,
     # Realized P/L is NOT in the account snapshot: it lives in deal
     # history (closed positions / deals). It is never computed here.
     "realized_profit": NOT_REPORTED,

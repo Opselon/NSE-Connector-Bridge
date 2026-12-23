@@ -467,3 +467,15 @@ def test_a4_failed_connect_with_no_last_error_returns_failure_dict(tmp_path):
     result = driver.connect()
     assert result["ok"] is False
     assert driver._last_error == {"code": None, "message": "initialize failed (no error detail)"}
+
+
+def test_margin_mode_reported_in_account_batch_for_server_hedge_proof():
+    # Server hedge gate reads account.margin_mode (0 netting /
+    # 1 exchange / 2 hedging); Bridge reports the raw MT5 value only.
+    acc = _account(margin_mode=2)
+    items = SyncEngine.account_items(acc, {"state": "CONNECTED"})
+    assert items["account"]["margin_mode"] == 2
+    assert items["provenance"]["margin_mode"] == "mt5_supplied"
+    # Unreported stays None (server = Unknown, fail-closed), never invented.
+    items = SyncEngine.account_items(_account(margin_mode=None), {"state": "CONNECTED"})
+    assert items["account"]["margin_mode"] is None
