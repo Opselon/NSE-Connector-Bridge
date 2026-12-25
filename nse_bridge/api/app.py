@@ -303,6 +303,32 @@ def create_app(ctx: BridgeContext) -> FastAPI:
             _periodic_diagnostics_drain(telemetry), name="nse-diagnostics-drain"
         )
         app.state.diagnostics_drain_task = diagnostics_drain_task
+        # Log capture: plain ERROR/WARNING log lines ([BOOT] MT5
+        # auto-connect FAILED, [API] unhandled error, ...) forward to
+        # this emitter as structured log.* events on the same
+        # diagnostics endpoint — before this, only explicitly emitted
+        # telemetry ever reached the Platform and customer defects
+        # stayed local. Attached only now that the HTTP sink exists,
+        # so buffered pre-attach boot errors flush straight into
+        # delivery; detached at shutdown so a stale emitter never
+        # receives records from a later app instance. The status
+        # snapshot reads already-maintained state only (no polling,
+        # no MT5 IPC): terminal state + server-channel state ride
+        # along on every captured event.
+        from ..reliability import log_capture
+
+        def _diagnostics_status() -> dict[str, Any]:
+            channel = ctx.server_channel_state or {}
+            return {
+                "mt5_state": getattr(ctx.driver, "state", None),
+                "mt5_connected": bool(ctx.driver.connected),
+                "broker_connected": getattr(ctx.driver, "broker_connected", None),
+                "server_connected": bool(channel.get("connected")),
+                "ws_state": channel.get("ws_state"),
+            }
+
+        log_capture.attach(telemetry, status_provider=_diagnostics_status)
+        app.state.log_capture = log_capture
         # Spec §16: the sync checkpoint survives restarts — restored
         # here at startup, persisted on every advance (sync.py).
         sync_engine = SyncEngine(
@@ -370,6 +396,9 @@ def create_app(ctx: BridgeContext) -> FastAPI:
             bool(ctx.settings.resolved_server_ws_url.startswith(("ws://", "wss://")) and ctx.settings.server_token),
         )
         yield
+        # Stop forwarding log lines into this (closing) emitter;
+        # capture returns to buffering for the next app instance.
+        log_capture.detach()
         await channel.stop()
         diagnostics_drain_task.cancel()
         try:

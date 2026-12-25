@@ -81,6 +81,7 @@ from .gui.tray import open_folder, start_tray
 from .gui.window import WINDOW_BROWSER, WINDOW_FAILED, WINDOW_TIMEOUT, destroy_native_window, open_window
 from .logging_setup import register_secret, setup_logging
 from .mt5.driver import Mt5Driver
+from .reliability.log_capture import install_log_capture, log_capture
 from .secrets import ensure_local_api_key
 
 
@@ -333,6 +334,13 @@ def main(argv=None) -> None:
 
     args = build_parser().parse_args(argv)
 
+    # Diagnostics log capture from the first serve-path line: boot
+    # ERROR/WARNING records buffer until the app lifespan attaches
+    # the telemetry emitter, then flush to the Platform diagnostics
+    # endpoint (reliability/log_capture.py). setup_logging() later
+    # removes all sinks and re-adds this one.
+    install_log_capture()
+
     settings = load_settings()
     if args.diagnostic:
         settings.diagnostic_mode = True
@@ -498,7 +506,12 @@ def _boot(args: argparse.Namespace, settings, progress: StartupProgress) -> _Boo
         progress.advance("Preparing bridge")
         driver = Mt5Driver(settings)
         ctx = BridgeContext(settings=settings, driver=driver)
-        setup_logging(settings.resolved_log_dir, settings.log_level, extra_sink=ctx.logs.sink)
+        setup_logging(
+            settings.resolved_log_dir,
+            settings.log_level,
+            extra_sink=ctx.logs.sink,
+            capture_sink=log_capture.sink,
+        )
         if settings.diagnostic_mode:
             logger.info("[BOOT] diagnostic mode ON: DEBUG telemetry enabled, log level {}", settings.log_level)
         if args.console:
