@@ -150,7 +150,7 @@ class _InterceptHandler(logging.Handler):
         logger.opt(depth=depth, exception=record.exc_info).log(level, redact_text(record.getMessage()))
 
 
-def setup_logging(log_dir: Path, level: str = "INFO", extra_sink=None) -> None:
+def setup_logging(log_dir: Path, level: str = "INFO", extra_sink=None, capture_sink=None) -> None:
     redact = make_redaction_filter()
     logger.remove()
     # The console sink is best-effort: a windowed (console=False)
@@ -183,6 +183,14 @@ def setup_logging(log_dir: Path, level: str = "INFO", extra_sink=None) -> None:
     )
     if extra_sink is not None:  # in-memory ring for get_bridge_logs
         logger.add(extra_sink, level=level.upper(), enqueue=False, filter=redact)
+    if capture_sink is not None:
+        # Diagnostics log capture (reliability/log_capture.py):
+        # ERROR/WARNING records forwarded to telemetry for server-side
+        # defect collection. Always WARNING+ regardless of the
+        # configured log level — a quiet console must not blind
+        # diagnostics. logger.remove() above wiped the early-boot
+        # installation; this re-adds it alongside the file sinks.
+        logger.add(capture_sink, level="WARNING", enqueue=False, filter=redact)
     logging.basicConfig(handlers=[_InterceptHandler()], level=0, force=True)
     for noisy in ("uvicorn.access", "httpx", "websockets.client"):
         logging.getLogger(noisy).setLevel(logging.WARNING)

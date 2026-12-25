@@ -50,6 +50,8 @@ a protocol with a single method, ``send(event) -> bool``.
 from __future__ import annotations
 
 import json
+import platform
+import sys
 import threading
 import time
 from collections import deque
@@ -61,6 +63,7 @@ from typing import Any, Protocol
 import httpx
 from loguru import logger
 
+from .. import BRIDGE_VERSION
 from ..logging_setup import sanitize_payload
 
 __all__ = [
@@ -520,6 +523,14 @@ class TelemetryEmitter:
         if severity == DEBUG and not self.diagnostic_mode:
             self.debug_dropped += 1
             return None
+        # Central enrichment: every event — explicit or log-captured
+        # (reliability/log_capture.py) — carries the Bridge version
+        # and platform in its details so the server can aggregate
+        # defects by release/OS without a contract change (the nine
+        # fields are unchanged). Caller-supplied values win.
+        enriched = dict(details or {})
+        enriched.setdefault("bridge_version", BRIDGE_VERSION)
+        enriched.setdefault("platform", f"{sys.platform}/{platform.machine() or 'unknown'}")
         event = TelemetryEvent(
             timestamp=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             severity=severity,
@@ -529,7 +540,7 @@ class TelemetryEmitter:
             command_id=command_id,
             component=component,
             error_code=error_code,
-            sanitized_details=sanitize_payload(details or {}),
+            sanitized_details=sanitize_payload(enriched),
         )
         self.emitted += 1
         # Local structured log always (redaction filter applies again

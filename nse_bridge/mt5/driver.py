@@ -974,6 +974,13 @@ class Mt5Driver:
         return self._connected
 
     @property
+    def state(self) -> str:
+        """Current connection state name (e.g. CONNECTED,
+        TERMINAL_ERROR, DISCONNECTED) — a cheap cached read for
+        diagnostics snapshots; never an IPC round-trip."""
+        return self._state
+
+    @property
     def broker_connected(self) -> bool | None:
         """Last proven terminal→broker link state (None = unprobed).
 
