@@ -96,7 +96,10 @@ async def test_bad_key_failed_auth_and_no_ws_connection(mock_server):
         assert manager.to_dict()["last_error"] == "key_invalid"
         await asyncio.sleep(0.5)  # the channel must never open, even given time
         assert mock_server.state.ws_connections == 0
-        assert not channel.running
+        # Wave 25: supervisor stays alive re-checking the gate (new
+        # key can revive FAILED_AUTH) but never opens the WS blocked.
+        assert channel.running
+        assert ctx.server_channel_state.get("ws_state") == "blocked_enrolment"
         assert "failed_auth" in (ctx.server_channel_state.get("last_error") or "")
         # Sync stops immediately too: a flush sends nothing.
         sync.enqueue("account", {"account": {"login": "12345678901"}, "terminal": {}})
