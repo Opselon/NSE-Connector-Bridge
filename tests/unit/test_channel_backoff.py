@@ -320,8 +320,11 @@ async def test_channel_recovers_after_blocked_enrolment(monkeypatch):
     import websockets
 
     settings = BridgeSettings(
-        _env_file=None, server_token="x", device_id="dev-1",
-        reconnect_initial_ms=10, reconnect_max_ms=20,
+        _env_file=None,
+        server_token="x",
+        device_id="dev-1",
+        reconnect_initial_ms=10,
+        reconnect_max_ms=20,
     )
     ctx = BridgeContext(settings=settings, driver=Mt5Driver(settings))
     enrolment = _RecoveringEnrolment()
@@ -350,8 +353,11 @@ async def test_channel_recovers_after_blocked_enrolment(monkeypatch):
 @pytest.mark.unit
 async def test_supervisor_watchdog_restarts_crashed_run(monkeypatch):
     settings = BridgeSettings(
-        _env_file=None, server_token="x", device_id="dev-1",
-        reconnect_initial_ms=10, reconnect_max_ms=20,
+        _env_file=None,
+        server_token="x",
+        device_id="dev-1",
+        reconnect_initial_ms=10,
+        reconnect_max_ms=20,
     )
     ctx = BridgeContext(settings=settings, driver=Mt5Driver(settings))
     channel = ServerChannel(ctx, EventBus())
