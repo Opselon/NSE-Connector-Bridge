@@ -595,8 +595,12 @@ async def test_channel_stays_down_on_failed_auth(monkeypatch):
     channel.start()
     try:
         await asyncio.sleep(0.3)
-        assert connect_calls == []  # FAILED_AUTH: no WS attempt, ever
-        assert not channel.running  # the supervisor exited with the reason exposed
+        assert connect_calls == []  # FAILED_AUTH: no WS attempt while blocked
+        # Wave 25 auto-recover: the supervisor stays alive re-checking
+        # the gate (a new key can revive FAILED_AUTH) instead of
+        # exiting permanently; the reason stays exposed either way.
+        assert channel.running
+        assert ctx.server_channel_state.get("ws_state") == "blocked_enrolment"
         assert "failed_auth" in (ctx.server_channel_state.get("last_error") or "")
         assert "key_invalid" in (ctx.server_channel_state.get("last_error") or "")
     finally:

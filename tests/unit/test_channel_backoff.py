@@ -283,3 +283,93 @@ async def test_chart_request_failure_answers_with_error_frame():
     assert frame["request_id"] == "r2"
     assert frame["status"] == "error"
     assert frame["error_code"] == "chart_error"
+
+
+# ---------------------------------------------------------------------------
+# Wave 25 auto-recover: a blocked enrolment gate or a crashed
+# supervisor must never leave the Bridge offline until manual restart.
+# ---------------------------------------------------------------------------
+class _RecoveringEnrolment:
+    """FAILED (terminal for the fast cycle) first, REGISTERED after —
+    exactly what the enrolment slow-retry / new-key relaunch produces."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.state = "failed"
+
+    async def wait_until_registered(self, stop) -> bool:
+        self.calls += 1
+        if self.calls == 1:
+            return False
+        self.state = "registered"
+        return True
+
+    def to_dict(self) -> dict:
+        return {
+            "state": self.state,
+            "last_error": "server_unreachable" if self.state == "failed" else None,
+            "last_error_message": None,
+            "next_retry_at": None,
+        }
+
+
+@pytest.mark.unit
+async def test_channel_recovers_after_blocked_enrolment(monkeypatch):
+    """Regression: _run used to RETURN on blocked enrolment, so when
+    enrolment later recovered the channel stayed dead forever."""
+    import websockets
+
+    settings = BridgeSettings(
+        _env_file=None, server_token="x", device_id="dev-1",
+        reconnect_initial_ms=10, reconnect_max_ms=20,
+    )
+    ctx = BridgeContext(settings=settings, driver=Mt5Driver(settings))
+    enrolment = _RecoveringEnrolment()
+    channel = ServerChannel(ctx, EventBus(), enrolment=enrolment)
+
+    waits: list[float] = []
+
+    async def fake_wait(delay: float) -> None:
+        waits.append(delay)
+        if len(waits) >= 2:  # enrolment recheck, then connect backoff
+            channel._stop.set()
+
+    monkeypatch.setattr(channel, "_wait_backoff", fake_wait)
+
+    def refused_connect(*args, **kwargs):
+        raise ConnectionRefusedError("mock ws down")
+
+    monkeypatch.setattr(websockets, "connect", refused_connect)
+    await asyncio.wait_for(channel._run(), timeout=5.0)
+    # Gate was re-checked after the block and a connect was attempted.
+    assert enrolment.calls >= 2
+    assert ctx.server_channel_state["ws_state"] == "retrying"
+    assert "ConnectionRefusedError" in ctx.server_channel_state["last_error_detail"]
+
+
+@pytest.mark.unit
+async def test_supervisor_watchdog_restarts_crashed_run(monkeypatch):
+    settings = BridgeSettings(
+        _env_file=None, server_token="x", device_id="dev-1",
+        reconnect_initial_ms=10, reconnect_max_ms=20,
+    )
+    ctx = BridgeContext(settings=settings, driver=Mt5Driver(settings))
+    channel = ServerChannel(ctx, EventBus())
+    runs = 0
+
+    async def flaky_run() -> None:
+        nonlocal runs
+        runs += 1
+        if runs == 1:
+            raise RuntimeError("boom outside connect try-block")
+        channel._stop.set()
+
+    async def no_wait(delay: float) -> None:
+        return None
+
+    monkeypatch.setattr(channel, "_run", flaky_run)
+    monkeypatch.setattr(channel, "_wait_backoff", no_wait)
+    await asyncio.wait_for(channel._supervise(), timeout=5.0)
+    assert runs == 2
+    assert ctx.server_channel_state["supervisor_restarts"] == 1
+    assert "boom" in ctx.server_channel_state["last_error_detail"]

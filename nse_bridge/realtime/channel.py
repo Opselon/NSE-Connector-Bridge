@@ -153,6 +153,11 @@ JITTER_MAX_S = 0.1  # §5.4: jitter of subsec_nanos % 100 ms
 #: re-registered within ~a minute of backoff. The count resets on any
 #: successful session or non-auth failure.
 MAX_WS_AUTH_FAILURES = 5
+#: How often the channel re-checks the enrolment gate while blocked
+#: (wave 25): FAILED enrolment slow-retries every 60 s and a new key
+#: can revive FAILED_AUTH at any moment, so the gate is re-polled
+#: wakeably instead of the supervisor exiting for good.
+ENROLMENT_BLOCKED_RECHECK_S = 15.0
 #: §17.1.3 chart frame budget, adaptive (Fix 7): the sustained rate
 #: stays the 60/min sliding window owned by ``ChartRateLimiter`` in
 #: ``nse_bridge.server.chart`` — this file must not second-guess it —
@@ -1003,7 +1008,7 @@ class ServerChannel:
             return
         self._ensure_components()
         self._stop.clear()
-        self._task = asyncio.create_task(self._run(), name="nse-server-channel")
+        self._task = asyncio.create_task(self._supervise(), name="nse-server-channel")
         self._start_rest_heartbeat()
         state = self.ctx.server_channel_state
         state["enabled"] = True
@@ -1071,6 +1076,19 @@ class ServerChannel:
             # command could sit undelivered for up to 30 s.
             if result.pending_commands > 0 and not self._is_ws_live():
                 self._request_ws_open()
+            elif (
+                not self._is_ws_live()
+                and (self._task is None or self._task.done())
+                and not self._stop.is_set()
+                and self.ctx.server_channel_state.get("enabled")
+                and self.ctx.server_channel_state.get("last_error_kind") != "config"
+            ):
+                # Wave 25: supervisor dead (crash / enrolment gate)
+                # while REST + enrolment are alive — restart it even
+                # with no commands pending, instead of waiting for a
+                # command to notice the Bridge is offline.
+                # _request_ws_open re-checks enrolment REGISTERED.
+                self._request_ws_open()
             # §4.1: while the WS is down, a changed manifest still
             # reaches the server over REST (the WS frame is the
             # mid-session path; the REST post is the offline path).
@@ -1121,9 +1139,56 @@ class ServerChannel:
         state["next_attempt_at"] = None
 
     # ------------------------------------------------------------------
+    async def _supervise(self) -> None:
+        """Watchdog around ``_run`` (wave 25 auto-recover).
+
+        ``_run`` already reconnects forever across transport drops,
+        but any exception OUTSIDE its connect try-block (enrolment
+        gate, backoff bookkeeping, a future refactor) used to kill
+        the supervisor task permanently: the Bridge stayed offline
+        until a manual restart even though the process, REST
+        heartbeat and enrolment were all alive. The watchdog
+        restarts ``_run`` after a backoff whenever it exits or
+        raises while the channel is not stopping, and exposes the
+        reason in the channel state instead of dying silently.
+        """
+        attempt = 0
+        while not self._stop.is_set():
+            try:
+                await self._run()
+                if self._stop.is_set():
+                    return
+                detail = "channel supervisor exited unexpectedly — restarting"
+                logger.error("[CHANNEL] {}", detail)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 — watchdog must never die with _run
+                if self._stop.is_set():
+                    return
+                detail = f"channel supervisor crashed: {type(exc).__name__}: {exc}"[:200]
+                logger.exception("[CHANNEL] {} — restarting", detail)
+            state = self.ctx.server_channel_state
+            state["connected"] = False
+            state["ws_state"] = "retrying"
+            state["last_error"] = detail
+            state["last_error_detail"] = detail
+            state["last_error_kind"] = "ws_transport"
+            state["supervisor_restarts"] = int(state.get("supervisor_restarts", 0)) + 1
+            delay = backoff_with_jitter(
+                backoff_delay(
+                    attempt,
+                    initial_s=self.ctx.settings.reconnect_initial_ms / 1000.0,
+                    cap_s=self.ctx.settings.reconnect_max_ms / 1000.0,
+                )
+            )
+            attempt += 1
+            state["next_attempt_at"] = (datetime.now(UTC) + timedelta(seconds=delay)).isoformat()
+            await self._wait_backoff(delay)
+
     async def _run(self) -> None:
         url = self.ctx.settings.resolved_server_ws_url
         attempt = 0
+        last_blocked_detail: str | None = None
         while not self._stop.is_set():
             # §5.1 gate: identity is established by the prior
             # register-device call — never open the WS before the
@@ -1150,8 +1215,23 @@ class ServerChannel:
                     state["last_error_kind"] = "enrolment"
                     state["ws_state"] = "blocked_enrolment"
                     state["next_attempt_at"] = status.get("next_retry_at")
-                    logger.error("[CHANNEL] not connecting — {}", detail)
-                    return
+                    if detail != last_blocked_detail:
+                        logger.error("[CHANNEL] not connecting — {}", detail)
+                        last_blocked_detail = detail
+                    if self._stop.is_set():
+                        break
+                    # Wave 25 auto-recover: do NOT return here. FAILED
+                    # enrolment slow-retries (60 s) and a new key
+                    # relaunches enrolment after FAILED_AUTH — both
+                    # can reach REGISTERED later, but a returned
+                    # supervisor never noticed and the Bridge stayed
+                    # offline until a manual restart (REST heartbeat
+                    # only restarted the channel when commands were
+                    # already pending). Wait wakeably and re-check the
+                    # gate; _request_ws_open() can cut the wait short.
+                    await self._wait_backoff(ENROLMENT_BLOCKED_RECHECK_S)
+                    continue
+                last_blocked_detail = None
             try:
                 logger.info("[CHANNEL] connecting to {}", url)
                 self.ctx.server_channel_state["ws_state"] = "connecting"
