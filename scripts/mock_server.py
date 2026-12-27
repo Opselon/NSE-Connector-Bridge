@@ -371,9 +371,7 @@ async def _ws_handler(ws: Any, state: MockServerState) -> None:
                 # Wave 40: the Platform acks an ingested action.result
                 # (duplicates too); the Bridge keeps the result in its
                 # durable pending queue until this ack arrives.
-                await ws.send(
-                    json.dumps({"type": "ack", "command_id": msg.get("correlation_id")})
-                )
+                await ws.send(json.dumps({"type": "ack", "command_id": msg.get("correlation_id")}))
             elif mtype in ("chart.data", "chart.tick"):
                 with state._lock:
                     state.chart_frames_received.append(msg)
