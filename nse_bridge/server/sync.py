@@ -391,6 +391,15 @@ class SyncEngine:
         # it; the pre-B4 "not pending means accepted" check did exactly
         # that on the dead-letter path).
         self._attempts: dict[str, int] = {}
+        # 409 account_switch_required pause state: the server refuses
+        # batches until the user confirms the MT5 account switch.
+        # While set, flush() sends nothing and burns no attempts —
+        # batches stay queued (never dead-lettered) and the state is
+        # surfaced via account_switch_required / sync_state() so the
+        # dashboard can show WHY sync is paused instead of a silent
+        # freeze. Cleared on the first accepted batch after the switch.
+        self._account_switch_required = False
+        self._account_switch_message: str | None = None
         self._dead_letter: list[dict[str, Any]] = []
         self._accepted_batch_ids: set[str] = set()
         self._consecutive_flush_failures = 0
@@ -500,6 +509,22 @@ class SyncEngine:
 
     def pending_count(self) -> int:
         return len(self._pending_snapshots) + len(self._pending_history)
+
+    @property
+    def account_switch_required(self) -> bool:
+        """True while sync is paused on a server 409 account switch."""
+        return self._account_switch_required
+
+    def sync_state(self) -> dict[str, Any]:
+        """Operator-visible sync state (dashboard/diagnostics)."""
+        return {
+            "pending_batches": self.pending_count(),
+            "dead_letter_batches": self.dead_letter_count(),
+            "account_switch_required": self._account_switch_required,
+            "account_switch_message": self._account_switch_message,
+            "paused": self._account_switch_required,
+            "pause_reason": "account_switch_required" if self._account_switch_required else None,
+        }
 
     def dead_letter_count(self) -> int:
         """How many batches reached the terminal dead-letter state."""
@@ -625,6 +650,35 @@ class SyncEngine:
                     self._requeue_in_order(batches[index:])
                     raise
                 except ServerError as exc:
+                    if exc.is_account_switch_required:
+                        # 409: server waits for the user to confirm the
+                        # MT5 account switch. Pause, do NOT dead-letter
+                        # and do NOT burn an attempt (the 2026-12-28
+                        # freeze dead-lettered 505 batches as malformed
+                        # this way). Batches stay queued in order; the
+                        # flush loop's backoff (cap 60 s) probes again,
+                        # so sync resumes by itself within a minute of
+                        # the user confirming the switch.
+                        failed += 1
+                        if not self._account_switch_required:
+                            logger.warning(
+                                "[SYNC] account_switch_required (409): sync PAUSED, "
+                                "keeping {} batches queued — confirm the account "
+                                "switch to resume; nothing will be dead-lettered",
+                                self.pending_count() + len(batches) - index,
+                            )
+                            telemetry = getattr(self.ctx, "telemetry", None) if self.ctx is not None else None
+                            if telemetry is not None:
+                                telemetry.warn(
+                                    "sync.account_switch_required",
+                                    component="server.sync",
+                                    error_code=exc.code.value,
+                                    details={"pending": self.pending_count() + len(batches) - index},
+                                )
+                        self._account_switch_required = True
+                        self._account_switch_message = exc.message
+                        self._requeue_in_order(batches[index:])
+                        break
                     failed += 1
                     self._attempts[batch_id] = self._attempts.get(batch_id, 0) + 1
                     attempts = self._attempts[batch_id]
@@ -703,6 +757,10 @@ class SyncEngine:
                     )
                 self._attempts.pop(batch_id, None)
                 self._accepted_batch_ids.add(batch_id)
+                if self._account_switch_required:
+                    logger.info("[SYNC] account switch confirmed — sync resumed")
+                    self._account_switch_required = False
+                    self._account_switch_message = None
                 sent += 1
         if failed:
             self._consecutive_flush_failures += 1

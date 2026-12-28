@@ -192,6 +192,7 @@ def get_bridge_health(ctx: BridgeContext, params: None) -> dict[str, Any]:
         "outbound_queued": channel_state.get("outbound_queued"),
         "pending_results": channel_state.get("pending_results"),
         "sync_pending_batches": sync_pending,
+        "sync_account_switch_required": bool(getattr(sync_engine, "account_switch_required", False)),
     }
     return {
         "healthy": mt5_ok,

@@ -11,6 +11,11 @@ Mapping (contract §3.6 table):
 - 403 ``subscription_expired`` / ``device_limit_exceeded`` /
   ``account_not_authorized`` / ``feature_not_enabled`` — mapped
   distinctly; no retry with the same key.
+- 409 ``account_switch_required`` — the batch reported a different
+  MT5 account than the device binding; the server refuses batches
+  until the user confirms the account switch. NOT malformed and NOT
+  terminal: sync pauses (batches stay queued, no dead-letter, no
+  attempt burn) and resumes once the switch is confirmed.
 - 429 ``rate_limited`` — back off; do not tight-loop.
 - 5xx (any code) — retryable with backoff.
 
@@ -34,6 +39,7 @@ class ServerErrorCode(str, Enum):
     DEVICE_LIMIT_EXCEEDED = "device_limit_exceeded"
     ACCOUNT_NOT_AUTHORIZED = "account_not_authorized"
     FEATURE_NOT_ENABLED = "feature_not_enabled"
+    ACCOUNT_SWITCH_REQUIRED = "account_switch_required"
     RATE_LIMITED = "rate_limited"
     SERVER_UNAVAILABLE = "server_unavailable"
     MALFORMED_RESPONSE = "malformed_response"
@@ -92,6 +98,12 @@ class ServerError(Exception):
         """True when the client must stop and never retry with this key."""
         return self.code in FATAL_AUTH_CODES
 
+    @property
+    def is_account_switch_required(self) -> bool:
+        """True when the server is waiting for a user-confirmed account
+        switch (409): pause sync, keep batches queued, never dead-letter."""
+        return self.code is ServerErrorCode.ACCOUNT_SWITCH_REQUIRED
+
     def __repr__(self) -> str:  # pragma: no cover — debugging aid
         return f"ServerError(code={self.code.value!r}, http_status={self.http_status}, retryable={self.retryable})"
 
@@ -123,6 +135,12 @@ def parse_error_response(http_status: int, payload: Any, *, retry_after_s: float
     raw_code = _extract_code(payload)
     message = _extract_message(payload) or f"server returned HTTP {http_status}"
 
+    if http_status == 409 and raw_code == ServerErrorCode.ACCOUNT_SWITCH_REQUIRED.value:
+        return ServerError(
+            ServerErrorCode.ACCOUNT_SWITCH_REQUIRED,
+            message,
+            http_status=409,
+        )
     if http_status == 429:
         return ServerError(
             ServerErrorCode.RATE_LIMITED,
