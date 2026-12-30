@@ -528,6 +528,64 @@ def validate_modify_sl_tp_geometry(
     return reasons
 
 
+def _verify_sltp_applied(ctx: BridgeContext, ticket: int, sl: float, tp: float, symbol: str) -> dict[str, Any]:
+    """Read the position back after a DONE/NO_CHANGES modify and prove
+    the broker SL/TP actually hold the requested values (owner bug
+    2026-12-31: a risk-free modify reported executed while the stop
+    had not moved, with no log anywhere). A mismatch — or a position
+    that vanished / cannot be read — raises TRADE_UNVERIFIED so the
+    command layer reconciles against MT5 truth and the failure lands
+    in the Platform DB as an ERROR, never a silent success.
+    Tolerance: half a broker digit-step on each leg (the broker
+    rounds 3528.286276902 to its symbol digits)."""
+    try:
+        pos = fetch_position(ctx, ticket)
+    except BridgeError as exc:
+        logger.error(
+            "[MODIFY_SLTP] ticket={} readback after DONE failed: {} — outcome unverified",
+            ticket, exc.message,
+        )
+        raise _unverified(
+            "modify_sl_tp",
+            f"SL/TP modification for #{ticket} reported DONE but the position "
+            f"could not be read back ({exc.message}) — outcome unverified.",
+            {"ticket": ticket, "sl": sl, "tp": tp},
+        ) from exc
+    live_sl = float(_f(pos, "sl", 0.0) or 0.0)
+    live_tp = float(_f(pos, "tp", 0.0) or 0.0)
+    try:
+        spec = require_symbol_info(ctx, symbol)
+        point = float(getattr(spec, "point", 0.0) or 0.0)
+    except Exception:  # noqa: BLE001 — tolerance fallback below
+        point = 0.0
+    tol = max(point, 1e-9)
+    # Broker digit rounding: requested 3528.286276902 lands as
+    # 3528.29 (2-digit XAUUSD) — up to half a digit-step (5 points
+    # at point=0.001... digit step = 10*point when point is the
+    # 3rd decimal). Allow one full digit-step, never more.
+    tol = max(10 * point, 1e-9) if point > 0 else 1e-6
+    sl_ok = abs(live_sl - float(sl)) <= tol
+    tp_ok = abs(live_tp - float(tp)) <= tol
+    if not (sl_ok and tp_ok):
+        logger.error(
+            "[MODIFY_SLTP] ticket={} DONE but broker SL/TP did NOT move: "
+            "requested sl={} tp={} live sl={} tp={} (tol={})",
+            ticket, sl, tp, live_sl, live_tp, tol,
+        )
+        raise _unverified(
+            "modify_sl_tp",
+            f"SL/TP modification for #{ticket} reported DONE but broker state "
+            f"shows sl={live_sl} tp={live_tp}, not requested sl={sl} tp={tp} "
+            "— outcome unverified, reconcile before retrying.",
+            {"ticket": ticket, "sl": sl, "tp": tp,
+             "verified_sl": live_sl, "verified_tp": live_tp},
+        )
+    logger.info(
+        "[MODIFY_SLTP] ticket={} verified live sl={} tp={}", ticket, live_sl, live_tp,
+    )
+    return {"verified_sl": live_sl, "verified_tp": live_tp}
+
+
 def modify_position_sltp(
     ctx: BridgeContext,
     ticket: int,
@@ -653,12 +711,14 @@ def modify_position_sltp(
                 retcode,
                 {"ticket": ticket, "no_changes": True, "attempts": attempt},
             )
+            verified = _verify_sltp_applied(ctx, ticket, float(sl), float(tp), symbol)
             return {
                 "status": "done",
                 "ticket": ticket,
                 "symbol": symbol,
                 "sl": sl,
                 "tp": tp,
+                **verified,
                 "retcode": retcode,
                 "retcode_label": translate_retcode(retcode),
                 "no_changes": True,
@@ -673,12 +733,14 @@ def modify_position_sltp(
                 retcode,
                 {"ticket": ticket, "attempts": attempt},
             )
+            verified = _verify_sltp_applied(ctx, ticket, float(sl), float(tp), symbol)
             return {
                 "status": "done",
                 "ticket": ticket,
                 "symbol": symbol,
                 "sl": sl,
                 "tp": tp,
+                **verified,
                 "retcode": retcode,
                 "retcode_label": translate_retcode(retcode),
                 "attempts": attempt,

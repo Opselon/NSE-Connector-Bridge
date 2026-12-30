@@ -337,7 +337,7 @@ def test_executor_reports_rejection_as_a_queued_warn_event():
     assert event.command_id == frame["command_id"]
 
 
-def test_executor_reports_expiry_as_local_only_info():
+def test_executor_reports_expiry_as_queued_warn_event():
     from datetime import timedelta
 
     from nse_bridge.config import BridgeSettings
@@ -371,6 +371,22 @@ def test_executor_reports_expiry_as_local_only_info():
     _execution, result = executor.execute(frame)
     assert result["status"] == "rejected"
     assert result["error"]["code"] == "Expired"
-    # INFO lifecycle event: logged locally, never queued for delivery.
-    assert len(emitter.queue) == 0
+    # Owner order 2026-12-31: EVERY command outcome reaches the
+    # Platform DB — expiry is a queued WARN audit event with facts.
+    assert len(emitter.queue) == 1
+    event = emitter.queue.snapshot()[0]
+    assert event.event_type == "command.expired"
+    assert event.severity == "WARN"
+    assert event.command_id == frame["command_id"]
+    assert event.sanitized_details["operation"] == "close_position"
+    assert event.sanitized_details["ticket"] == "9000001"
+
+
+def test_command_audit_info_is_queued_but_other_info_is_not():
+    emitter = TelemetryEmitter("dev-1")
+    emitter.info("command.completed", component="server.commands",
+                 command_id="c1", details={"status": "executed", "operation": "modify_sl_tp"})
+    emitter.info("channel.connected", component="realtime.channel")
+    assert len(emitter.queue) == 1
+    assert emitter.queue.snapshot()[0].event_type == "command.completed"
     assert emitter.info_local_only == 1

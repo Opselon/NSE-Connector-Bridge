@@ -1104,13 +1104,25 @@ class CommandValidator:
         expires = normalize_utc(envelope.expires_at, 0)
         assert expires is not None  # parse_envelope already checked
         if expires <= self._clock():
+            logger.warning(
+                "[COMMAND] {} {} rejected EXPIRED (expires_at={})",
+                envelope.command_id, envelope.operation_type, envelope.expires_at,
+            )
             return ValidationOutcome(rejection=RejectionReason.EXPIRED)
         # 3 — wrong device
         if envelope.device_id != self.device_id:
+            logger.warning(
+                "[COMMAND] {} {} rejected WRONG_DEVICE (frame device={} ours={})",
+                envelope.command_id, envelope.operation_type, envelope.device_id, self.device_id,
+            )
             return ValidationOutcome(rejection=RejectionReason.WRONG_DEVICE)
         # 4 — wrong account (fail closed when no account is bound)
         bound = self._get_account_id()
         if bound is None or envelope.account_id != bound:
+            logger.warning(
+                "[COMMAND] {} {} rejected WRONG_ACCOUNT (frame account={} bound={})",
+                envelope.command_id, envelope.operation_type, envelope.account_id, bound,
+            )
             return ValidationOutcome(rejection=RejectionReason.WRONG_ACCOUNT)
         # 5 — allowlist (5a: modify_pending capability gate, §17.4;
         #     5b: v2 negotiation + open_order §17.5 activation gate;
@@ -1125,6 +1137,10 @@ class CommandValidator:
         negotiation = negotiate_protocol_version(envelope.protocol_version)
         allowed = SERVER_ALLOWLIST_V2 if negotiation.negotiated else SERVER_ALLOWLIST
         if envelope.operation_type not in allowed:
+            logger.warning(
+                "[COMMAND] {} {} rejected UNSUPPORTED_OPERATION (protocol_version={!r})",
+                envelope.command_id, envelope.operation_type, envelope.protocol_version,
+            )
             if envelope.operation_type in V2_ONLY_OPERATIONS and not negotiation.negotiated:
                 logger.warning(
                     "[COMMAND] {} requires protocol v2 (envelope protocol_version={!r})",
@@ -1158,11 +1174,20 @@ class CommandValidator:
                 return ValidationOutcome(rejection=RejectionReason.SYMBOL_NOT_ALLOWED)
         # 6 — entitlement (position_manager AND auto_trade, §6.4 step 2)
         if not (self.entitlements.position_manager and self.entitlements.auto_trade):
+            logger.warning(
+                "[COMMAND] {} {} rejected AUTO_TRADE_NOT_ENABLED (position_manager={} auto_trade={})",
+                envelope.command_id, envelope.operation_type,
+                self.entitlements.position_manager, self.entitlements.auto_trade,
+            )
             return ValidationOutcome(rejection=RejectionReason.AUTO_TRADE_NOT_ENABLED)
         # 7 — replay (only a SUCCESSFUL validation consumes the id).
         # Atomic check-and-consume (wave 40): two concurrent
         # deliveries of the same command_id must not both pass.
         if not self.replay_cache.try_consume(envelope.command_id):
+            logger.warning(
+                "[COMMAND] {} {} rejected REPLAYED (already consumed)",
+                envelope.command_id, envelope.operation_type,
+            )
             return ValidationOutcome(rejection=RejectionReason.REPLAYED)
         return ValidationOutcome(envelope=envelope)
 
@@ -1478,63 +1503,87 @@ class CommandExecutor:
     # ------------------------------------------------------------------
     def execute(self, frame: Any) -> tuple[CommandExecution, dict[str, Any]]:
         """Execute one command, then report its terminal state as one
-        structured telemetry event (INFO for lifecycle, WARN for
-        UNKNOWN/failed — INFO is never queued for delivery, §8)."""
+        structured telemetry event. EVERY outcome (executed, partial,
+        rejected, expired, failed, unknown) is queued for delivery to
+        the Platform diagnostics DB with the full command facts —
+        operation, ticket, symbol, SL/TP/volume, retcode, error cause
+        (owner order 2026-12-31: no server command may end silently).
+        """
         execution, result = self._execute_inner(frame)
+        operation: dict[str, Any] = {}
+        if isinstance(frame, dict) and isinstance(frame.get("operation"), dict):
+            operation = frame["operation"]
+        payload = result.get("payload") if isinstance(result, dict) else None
+        payload = payload if isinstance(payload, dict) else {}
+        error = result.get("error") if isinstance(result, dict) else None
+        error = error if isinstance(error, dict) else {}
+        details: dict[str, Any] = {
+            "status": result.get("status") if isinstance(result, dict) else None,
+            "state": execution.state.value,
+            "operation": operation.get("type"),
+            "ticket": operation.get("ticket") or payload.get("ticket"),
+            "symbol": operation.get("symbol") or payload.get("symbol"),
+            "side": operation.get("side"),
+            "volume": operation.get("volume") or payload.get("volume"),
+            "sl": operation.get("sl") if operation.get("sl") is not None else payload.get("sl"),
+            "tp": operation.get("tp") if operation.get("tp") is not None else payload.get("tp"),
+            "verified_sl": payload.get("verified_sl"),
+            "verified_tp": payload.get("verified_tp"),
+            "retcode": payload.get("retcode") or error.get("retcode"),
+            "attempts": payload.get("attempts"),
+            "duration_ms": result.get("duration_ms") if isinstance(result, dict) else None,
+            "deduplicated": bool(result.get("deduplicated")) if isinstance(result, dict) else False,
+            "error_cause": error.get("cause") or error.get("message"),
+        }
+        # Local log line for every command outcome (shipped too when
+        # WARNING/ERROR; the telemetry event below is the DB record).
+        log = logger.info if execution.state in (
+            CommandState.COMPLETED, CommandState.PARTIALLY_COMPLETED,
+        ) else logger.warning
+        log(
+            "[COMMAND_AUDIT] {} {} ticket={} status={} state={} sl={} tp={} retcode={} error={}",
+            execution.command_id, details["operation"], details["ticket"],
+            details["status"], details["state"], details["sl"], details["tp"],
+            details["retcode"], details["error_cause"],
+        )
         telemetry = self.telemetry
         if telemetry is not None:
-            error = result.get("error") if isinstance(result, dict) else None
-            error_code = error.get("code") if isinstance(error, dict) else None
             state = execution.state
+            error_code = error.get("code")
             if state is CommandState.COMPLETED:
                 telemetry.info(
-                    "command.completed",
-                    component="server.commands",
-                    command_id=execution.command_id,
-                    details={"status": result.get("status")},
+                    "command.completed", component="server.commands",
+                    command_id=execution.command_id, details=details,
                 )
             elif state is CommandState.PARTIALLY_COMPLETED:
                 telemetry.info(
-                    "command.partially_completed",
-                    component="server.commands",
+                    "command.partially_completed", component="server.commands",
                     command_id=execution.command_id,
-                    details={
-                        "status": result.get("status"),
-                        "partial": True,
-                        "closed_volume": (result.get("payload") or {}).get("closed_volume")
-                        if isinstance(result.get("payload"), dict)
-                        else None,
-                        "remaining_volume": (result.get("payload") or {}).get("remaining_volume")
-                        if isinstance(result.get("payload"), dict)
-                        else None,
-                    },
+                    details={**details, "partial": True,
+                             "closed_volume": payload.get("closed_volume"),
+                             "remaining_volume": payload.get("remaining_volume")},
                 )
             elif state is CommandState.UNKNOWN:
-                telemetry.warn(
-                    "command.unknown",
-                    component="server.commands",
+                telemetry.error(
+                    "command.unknown", component="server.commands",
                     command_id=execution.command_id,
-                    error_code="TRADE_UNVERIFIED",
-                    details={
-                        "status": result.get("status"),
-                        "recovery": "reconcile MT5 state before any retry; never blind-retry",
-                    },
+                    error_code=error_code or "TRADE_UNVERIFIED",
+                    details={**details, "recovery": "reconcile MT5 state before any retry; never blind-retry"},
                 )
             elif state is CommandState.EXPIRED:
-                telemetry.info(
-                    "command.expired",
-                    component="server.commands",
+                telemetry.warn(
+                    "command.expired", component="server.commands",
                     command_id=execution.command_id,
-                    error_code="Expired",
-                    details={"status": result.get("status")},
+                    error_code=error_code or "Expired", details=details,
                 )
             elif state is CommandState.FAILED:
-                telemetry.warn(
-                    "command.failed",
-                    component="server.commands",
+                # rejected (validation/gate) vs mcp_failed (broker):
+                # both must land in the DB, broker failures as ERROR.
+                emit = telemetry.error if details["status"] == "mcp_failed" else telemetry.warn
+                emit(
+                    "command.failed", component="server.commands",
                     command_id=execution.command_id,
-                    error_code=error_code,
-                    details={"status": result.get("status")},
+                    error_code=error_code, details=details,
                 )
         self._record_recent(frame, execution, result)
         return execution, result
