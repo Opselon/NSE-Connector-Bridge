@@ -188,7 +188,12 @@ P3 v2 protocol (Bridge v1.4.0 B3 — Platform MASTER §14,
   redelivery — same ``command_id`` (validator replay cache) or the
   same idempotency key under a new ``command_id`` — returns the
   stored result with ``deduplicated: true`` and never touches MT5
-  twice.
+  twice. Wave 40: the store is seeded at executor construction
+  from the durable pending-results queue (a restart no longer
+  forgets unacknowledged terminal results and re-executes their
+  commands), one in-flight claim per key serializes concurrent
+  redeliveries (released in a ``finally``), and the store is
+  rechecked after the fence is acquired, not only before it.
 - Fencing: a single active command per (device, fence token), where
   the token is per-ticket (``ticket:<n>``) when the envelope carries
   a ticket (P1-3: independent tickets no longer serialize behind
@@ -222,7 +227,7 @@ from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import Enum
-from threading import Condition, Lock
+from threading import Condition, Event, Lock
 from typing import TYPE_CHECKING, Any
 
 from loguru import logger
@@ -734,19 +739,44 @@ class ReplayCache:
     Only a SUCCESSFUL validation consumes an id. Failed validations
     leave the id reusable (e.g. an expired command re-issued with a
     fresh ``expires_at`` under the same id is not a replay).
+
+    Thread-safe (wave 40): commands execute on threadpool threads, so
+    the check-and-consume at validation step 7 must be atomic —
+    :meth:`try_consume` is the only correct gate; a separate
+    ``__contains__`` + :meth:`consume` pair lets two concurrent
+    deliveries of the same ``command_id`` both pass step 7.
     """
 
     def __init__(self, max_ids: int = REPLAY_CACHE_MAX) -> None:
         self.max_ids = max_ids
         self._ids: OrderedDict[str, None] = OrderedDict()
+        self._lock = Lock()
 
     def __contains__(self, command_id: str) -> bool:
-        return command_id in self._ids
+        with self._lock:
+            return command_id in self._ids
 
     def __len__(self) -> int:
-        return len(self._ids)
+        with self._lock:
+            return len(self._ids)
 
     def consume(self, command_id: str) -> None:
+        with self._lock:
+            self._consume_locked(command_id)
+
+    def try_consume(self, command_id: str) -> bool:
+        """Atomically consume ``command_id`` iff not already present.
+
+        Returns True when this caller consumed the id (validation may
+        proceed), False when it was already consumed (a replay).
+        """
+        with self._lock:
+            if command_id in self._ids:
+                return False
+            self._consume_locked(command_id)
+            return True
+
+    def _consume_locked(self, command_id: str) -> None:
         self._ids[command_id] = None
         while len(self._ids) > self.max_ids:
             self._ids.popitem(last=False)
@@ -766,30 +796,97 @@ class IdempotencyStore:
     re-validate). Stored results are returned as copies with
     ``deduplicated: true`` stamped on top, so the server can tell a
     replayed answer from a fresh execution.
+
+    Thread-safe (wave 40) and claim-guarded: besides the stored
+    terminal results, the store tracks IN-FLIGHT claims by
+    idempotency key. The executor claims a key before validation and
+    holds the claim until the terminal result is stored (released in
+    a ``finally``), so a concurrent redelivery of the same key waits
+    for the first execution and then answers from the store —
+    deduplicated — instead of racing it into a second MT5 dispatch.
     """
 
     def __init__(self, max_keys: int = IDEMPOTENCY_STORE_MAX) -> None:
         self.max_keys = max_keys
         self._results: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._inflight: dict[str, Event] = {}
+        self._lock = Lock()
 
     def __contains__(self, key: str) -> bool:
-        return key in self._results
+        with self._lock:
+            return key in self._results
 
     def __len__(self) -> int:
-        return len(self._results)
+        with self._lock:
+            return len(self._results)
 
     def get(self, key: str) -> dict[str, Any] | None:
-        stored = self._results.get(key)
-        if stored is None:
-            return None
-        copy = dict(stored)
+        with self._lock:
+            stored = self._results.get(key)
+            if stored is None:
+                return None
+            copy = dict(stored)
         copy["deduplicated"] = True
         return copy
 
     def put(self, key: str, result: dict[str, Any]) -> None:
-        self._results[key] = dict(result)
-        while len(self._results) > self.max_keys:
-            self._results.popitem(last=False)
+        with self._lock:
+            self._results[key] = dict(result)
+            while len(self._results) > self.max_keys:
+                self._results.popitem(last=False)
+
+    def try_claim(self, key: str) -> tuple[bool, Event]:
+        """Claim ``key`` for in-flight execution.
+
+        Returns ``(True, event)`` when the caller now holds the claim
+        (it MUST call :meth:`release_claim` in a ``finally``), or
+        ``(False, event)`` when another execution already holds it —
+        ``event`` is set when that execution releases, after which
+        the caller retries the claim and re-reads the store.
+        """
+        with self._lock:
+            existing = self._inflight.get(key)
+            if existing is not None:
+                return False, existing
+            event = Event()
+            self._inflight[key] = event
+            return True, event
+
+    def release_claim(self, key: str) -> None:
+        """Release the in-flight claim on ``key`` and wake waiters."""
+        with self._lock:
+            event = self._inflight.pop(key, None)
+        if event is not None:
+            event.set()
+
+    def seed(self, results: list[dict[str, Any]]) -> int:
+        """Seed stored results from durable pending results (wave 40).
+
+        A Bridge restart used to forget every terminal result whose
+        ``action.result`` was still unacknowledged in the durable
+        pending queue: the Platform re-delivered the command, the
+        in-memory store missed, and the command executed a SECOND
+        time. Seeding from the pending snapshot closes that — the
+        redelivery answers from the seeded result, deduplicated.
+
+        The seed key is the result's stamped ``idempotency_key``
+        (wave 40 terminal results carry it), falling back to
+        ``correlation_id`` (== ``command_id``, the production key)
+        for results persisted by older Bridges. Returns how many
+        results were seeded.
+        """
+        seeded = 0
+        for result in results:
+            if not isinstance(result, dict):
+                continue
+            if result.get("event_type") not in (None, "action.result"):
+                continue
+            key = result.get("idempotency_key") or result.get("correlation_id")
+            if not key:
+                continue
+            self.put(str(key), result)
+            seeded += 1
+        return seeded
 
 
 class CommandFence:
@@ -1062,10 +1159,11 @@ class CommandValidator:
         # 6 — entitlement (position_manager AND auto_trade, §6.4 step 2)
         if not (self.entitlements.position_manager and self.entitlements.auto_trade):
             return ValidationOutcome(rejection=RejectionReason.AUTO_TRADE_NOT_ENABLED)
-        # 7 — replay (only a SUCCESSFUL validation consumes the id)
-        if envelope.command_id in self.replay_cache:
+        # 7 — replay (only a SUCCESSFUL validation consumes the id).
+        # Atomic check-and-consume (wave 40): two concurrent
+        # deliveries of the same command_id must not both pass.
+        if not self.replay_cache.try_consume(envelope.command_id):
             return ValidationOutcome(rejection=RejectionReason.REPLAYED)
-        self.replay_cache.consume(envelope.command_id)
         return ValidationOutcome(envelope=envelope)
 
 
@@ -1294,6 +1392,31 @@ class CommandExecutor:
         #: per-ticket): modify ops are rare and user-initiated, and no
         #: other lock is held here, so no deadlock.
         self._modify_lock = Lock()
+        # Wave 40 durable idempotency: seed the in-memory store (and
+        # the validator's replay cache) from the pending-results
+        # queue snapshot. On a Bridge restart the queue is the
+        # DurableResultQueue reloaded from pending_results.jsonl —
+        # every result still in it was produced but never
+        # acknowledged by the Platform, so the Platform will
+        # re-deliver its command. Without the seed the redelivery
+        # missed the (empty) store and executed a second time; with
+        # it, the redelivery answers from the seeded terminal result,
+        # deduplicated, and MT5 is never touched twice. The replay
+        # cache seed covers legacy results whose idempotency key was
+        # distinct from command_id and never stamped on the result:
+        # the same command_id then fails step 7 closed (Replayed)
+        # instead of re-executing.
+        if results_queue is not None:
+            pending = results_queue.snapshot()
+            seeded = self.idempotency_store.seed(pending)
+            for result in pending:
+                if isinstance(result, dict) and result.get("correlation_id"):
+                    validator.replay_cache.consume(str(result["correlation_id"]))
+            if seeded:
+                logger.info(
+                    "[COMMAND] seeded {} pending result(s) into the idempotency store (wave 40)",
+                    seeded,
+                )
 
     def recent_executions(self, limit: int = 50) -> list[dict[str, Any]]:
         """Most recent command executions, newest first (C4 GUI input)."""
@@ -1462,11 +1585,74 @@ class CommandExecutor:
         result["server_lifecycle"] = lifecycle.to_dict()
         execution.transition(CommandState.EXPIRED if reason is RejectionReason.EXPIRED else CommandState.FAILED)
         execution.result = result
-        self.idempotency_store.put(self._idempotency_key(envelope), result)
-        self._persist(result)
+        self._store_terminal(envelope, result)
         return execution, result
 
     def _execute_inner(self, frame: Any) -> tuple[CommandExecution, dict[str, Any]]:
+        """Claim-guarded entry (wave 40): one in-flight execution per
+        idempotency key.
+
+        The claim is taken BEFORE validation, keyed by the frame's
+        ``idempotency_key`` (or ``command_id``): a concurrent
+        redelivery of the same key waits for the holder to finish —
+        its terminal result is in the store by then — then proceeds
+        through the normal path, where the replay cache / store
+        pre-check answers it deduplicated. Without the claim, two
+        concurrent deliveries both missed the store pre-check (the
+        check ran before the fence, with no lock and no recheck) and
+        both dispatched to MT5. The claim is released in a
+        ``finally`` on every path, crash included — a stuck claim
+        would wedge the key forever. A waiter that outlives the
+        holder's whole budget (fence wait + execution timeout +
+        slack) is rejected Fenced, never executed blind.
+        """
+        key: str | None = None
+        if isinstance(frame, dict):
+            raw_key = frame.get("idempotency_key") or frame.get("command_id")
+            key = str(raw_key) if raw_key else None
+        if key is None:
+            # No key to claim (malformed frame) — validation rejects it.
+            return self._execute_claimed(frame)
+        deadline = time.monotonic() + self.fence_timeout_s + self.execution_timeout_s + 60.0
+        while True:
+            acquired, event = self.idempotency_store.try_claim(key)
+            if acquired:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "[COMMAND] idempotency claim for key {} still held after {:.0f}s — rejecting Fenced",
+                    key,
+                    self.fence_timeout_s + self.execution_timeout_s + 60.0,
+                )
+                command_id = str(frame.get("command_id") or new_uuid7_str())
+                execution = CommandExecution(command_id=command_id)
+                operation = frame.get("operation")
+                operation_type = str(operation.get("type") or "") if isinstance(operation, dict) else ""
+                result = rejection_result(
+                    device_id=self.validator.device_id,
+                    command_id=command_id,
+                    account_id=str(frame.get("account_id") or ""),
+                    reason=RejectionReason.FENCED,
+                    operation_type=operation_type,
+                    user_id=self.user_id,
+                )
+                lifecycle = ServerLifecycle(command_id=command_id)
+                lifecycle.record("failed")
+                result["server_lifecycle"] = lifecycle.to_dict()
+                execution.transition(CommandState.FAILED)
+                execution.result = result
+                # Not stored, not persisted: the holder may still
+                # produce the key's real terminal result, and this
+                # rejection must not shadow it in the durable queue.
+                return execution, result
+            event.wait(timeout=remaining)
+        try:
+            return self._execute_claimed(frame)
+        finally:
+            self.idempotency_store.release_claim(key)
+
+    def _execute_claimed(self, frame: Any) -> tuple[CommandExecution, dict[str, Any]]:
         started = datetime.now(UTC)
         command_id = frame.get("command_id") if isinstance(frame, dict) else None
         command_id = str(command_id) if command_id else new_uuid7_str()
@@ -1589,6 +1775,25 @@ class CommandExecutor:
                 fence_token,
             )
             return self._finish_rejection(execution, envelope, RejectionReason.FENCED, started, lifecycle)
+        # Wave 40 recheck AFTER the fence: the store pre-check ran
+        # before the fence wait, so a terminal result stored while
+        # this command queued for the fence (a same-key execution on
+        # another executor sharing the store, a seeded durable
+        # result) must still stop a second dispatch. The in-flight
+        # claim makes this belt-and-braces within one executor; the
+        # fence finally below releases the fence on this path too.
+        stored_after_fence = self.idempotency_store.get(self._idempotency_key(envelope))
+        if stored_after_fence is not None:
+            try:
+                state, result = self._redeliver(stored_after_fence, envelope.command_id)
+                lifecycle.record("confirmed" if state is CommandState.COMPLETED else "failed")
+                result["server_lifecycle"] = lifecycle.to_dict()
+                execution.transition(state)
+                execution.result = result
+                self._persist(result)
+                return execution, result
+            finally:
+                self.fence.release(self.validator.device_id, fence_token, envelope.command_id)
         # P1-3 worker priority lane: the whole dispatch runs in the
         # command lane of the serialized MT5 worker queue, so a
         # command's driver jobs jump chart/sync work still queued
@@ -1659,8 +1864,7 @@ class CommandExecutor:
                     )
                     execution.transition(CommandState.UNKNOWN)
                     execution.result = result
-                    self.idempotency_store.put(self._idempotency_key(envelope), result)
-                    self._persist(result)
+                    self._store_terminal(envelope, result)
                     return execution, result
             # Partial execution is a distinct LOCAL terminal state (spec §7);
             # the wire status stays "executed" (§6.5 has no partial status —
@@ -1687,8 +1891,7 @@ class CommandExecutor:
             else:
                 execution.transition(CommandState.COMPLETED)
             execution.result = result
-            self.idempotency_store.put(self._idempotency_key(envelope), result)
-            self._persist(result)
+            self._store_terminal(envelope, result)
             return execution, result
         finally:
             self.fence.release(self.validator.device_id, fence_token, envelope.command_id)
@@ -1876,8 +2079,7 @@ class CommandExecutor:
                 )
                 execution.transition(CommandState.COMPLETED)
                 execution.result = result
-                self.idempotency_store.put(self._idempotency_key(envelope), result)
-                self._persist(result)
+                self._store_terminal(envelope, result)
                 return execution, result
             lifecycle.record("unknown")
             result = build_action_result(
@@ -1905,8 +2107,7 @@ class CommandExecutor:
             )
             execution.transition(CommandState.UNKNOWN)
             execution.result = result
-            self.idempotency_store.put(self._idempotency_key(envelope), result)
-            self._persist(result)
+            self._store_terminal(envelope, result)
             return execution, result
         category = "Prerequisite" if exc.code in (ErrorCode.SYMBOL_NOT_FOUND,) else "Execution"
         lifecycle.record("failed")
@@ -1933,8 +2134,7 @@ class CommandExecutor:
         )
         execution.transition(CommandState.FAILED)
         execution.result = result
-        self.idempotency_store.put(self._idempotency_key(envelope), result)
-        self._persist(result)
+        self._store_terminal(envelope, result)
         return execution, result
 
     def _sl_tp_tolerance(self, symbol: str) -> float:
@@ -2080,6 +2280,20 @@ class CommandExecutor:
         except BridgeError:
             return None
         return None
+
+    def _store_terminal(self, envelope: CommandEnvelope, result: dict[str, Any]) -> None:
+        """Store a terminal result by idempotency key + persist it.
+
+        The key is stamped onto the result envelope (additive field,
+        wave 40) BEFORE persisting, so a later restart can seed the
+        idempotency store from the durable pending queue under the
+        exact key — including a key distinct from ``command_id``,
+        which ``correlation_id`` alone cannot recover.
+        """
+        key = self._idempotency_key(envelope)
+        result["idempotency_key"] = key
+        self.idempotency_store.put(key, result)
+        self._persist(result)
 
     def _persist(self, result: dict[str, Any]) -> None:
         if self.results_queue is not None:

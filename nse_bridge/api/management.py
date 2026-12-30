@@ -1111,6 +1111,7 @@ async def diagnostics_summary(request: Request) -> dict[str, Any]:
     sync = {
         "available": sync_engine is not None,
         "pending_batches": sync_engine.pending_count() if sync_engine is not None else None,
+        "account_switch_required": sync_engine.account_switch_required if sync_engine is not None else None,
         "checkpoint": sync_engine.checkpoint.iso if sync_engine is not None else None,
     }
     # Reliability (§8): telemetry queue state + per-scenario
@@ -1291,6 +1292,7 @@ async def diagnostics_report(request: Request) -> dict[str, Any]:
         "sync": {
             "available": sync_engine is not None,
             "pending_batches": sync_engine.pending_count() if sync_engine is not None else None,
+            "account_switch_required": sync_engine.account_switch_required if sync_engine is not None else None,
             "checkpoint": sync_engine.checkpoint.iso if sync_engine is not None else None,
         },
         "execution": execution,

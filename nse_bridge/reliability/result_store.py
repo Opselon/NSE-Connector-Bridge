@@ -13,8 +13,14 @@ keeps a bounded JSONL file (``pending_results.jsonl`` in the bridge
 ``data_dir``) mirroring the in-memory queue, and
 :class:`DurableResultQueue` is the drop-in queue that keeps the two
 in sync. On startup the persisted results are re-queued and the
-channel re-sends them on reconnect (§6.5); on a successful send the
-result is removed from both the queue and the file.
+channel re-sends them on reconnect (§6.5); a result is removed
+from both the queue and the file ONLY when the Platform acks its
+``command_id`` after ingest (wave 40 — a successful socket send
+alone proved nothing and lost results on a Platform crash between
+send and ingest). The executor also seeds its idempotency store
+from this queue's snapshot, so a re-delivered command whose result
+is still pending here answers deduplicated instead of executing
+a second time after a Bridge restart.
 
 Bounds (same discipline as the in-memory queue, §3.3/§6.5):
 

@@ -17,7 +17,10 @@ Frames, server → client (§5.2 ONLY):
 - ``command`` — CommandEnvelope (§6.2)
 - ``sync_request`` — re-send ``account`` batch then ``positions``
   (also the account-switch trigger, §7.3)
-- ``ack`` — informational (the REST 200 ack is authoritative)
+- ``ack`` — with ``command_id``: the Platform ingested that
+  command's ``action.result`` (wave 40) — only then is the result
+  removed from the durable pending queue. Without ``command_id``
+  (batch ack): informational, the REST 200 ack is authoritative
 - ``heartbeat`` — server heartbeat reply
 - ``chart.request`` / ``chart.subscribe`` / ``chart.unsubscribe`` (§17.1)
 
@@ -48,7 +51,14 @@ acknowledgement IS the ``action.result`` envelope.
 Outbound (§5.3/§5.4): bound 128 messages; results first, chart frames
 second; the oldest unsent chart frame is dropped with a warning when
 full (chart data is re-derivable by re-request, command results are
-not). Chart frames additionally pass the §17.1.3 budget (60/min
+not). A result leaves the durable pending queue ONLY on the
+Platform's ``ack`` for its ``command_id`` (wave 40) — a successful
+socket send proves nothing about ingest, and deleting on send lost
+the result whenever the Platform crashed after the send but before
+ingest. Unacknowledged results are re-sent on reconnect and again
+when no ack arrives within ``RESULT_ACK_TIMEOUT_S`` of a send;
+the Platform dedupes duplicate results and acks duplicates too,
+so re-sends are safe. Chart frames additionally pass the §17.1.3 budget (60/min
 sustained, see ``_enqueue_chart``): the budget is adaptive — a burst
 allowance covers the connect warm-up when the server sends 20+
 subscriptions at once, and a newer pending delta for the same
@@ -141,6 +151,13 @@ from ..server.sync_checkpoint import CHECKPOINT_FILENAME, SyncCheckpointStore
 __all__ = ["ServerChannel", "backoff_delay", "backoff_with_jitter", "classify_ws_connect_error"]
 
 HEARTBEAT_DEAD_S = 45.0  # §5.3: session dead after 45 s without a frame
+#: Wave 40: an ``action.result`` sent but not acked by the Platform
+#: within this window is re-sent (checked on each heartbeat tick).
+#: 30 s = two heartbeat intervals — long enough that a healthy
+#: ingest+ack round-trip never triggers a spurious re-send, short
+#: enough that a lost ack heals inside the 45 s session-liveness
+#: window instead of waiting for a reconnect.
+RESULT_ACK_TIMEOUT_S = 30.0
 OUTBOUND_MAX = 128  # §5.3/§5.4: bounded channels, 128 messages each way
 BACKOFF_INITIAL_S = 0.5  # §5.4: initial 500 ms
 BACKOFF_CAP_S = 30.0  # §5.4: capped at 30 s
@@ -339,10 +356,16 @@ class _OutboundQueue:
         instead of letting it grow invisibly while sending is gated."""
         return self._total()
 
-    def put_result(self, frame: dict[str, Any]) -> None:
+    def put_result(self, frame: dict[str, Any]) -> dict[str, Any] | None:
+        """Enqueue a result frame; return the frame dropped to make
+        room (chart or result), or None. The caller tracks which
+        results are queued on the wire (wave 40 ack bookkeeping), so
+        a dropped result must be reported, never silent."""
+        dropped: dict[str, Any] | None = None
         if self._total() >= self.maxsize:
             if self._charts:
                 dropped = self._charts.popleft()
+                self._forget_chart(dropped)
                 logger.warning(
                     "[CHANNEL] outbound full — dropped oldest chart frame "
                     "(symbol={}) to make room for a command result",
@@ -358,6 +381,17 @@ class _OutboundQueue:
                 )
         self._results.append(frame)
         self._item_ready.set()
+        return dropped
+
+    def remove_result(self, correlation_id: str) -> bool:
+        """Drop a still-queued result frame by correlation id (wave
+        40: its ack arrived, a queued re-send is now pointless).
+        Returns True when a frame was removed."""
+        for index, queued in enumerate(self._results):
+            if queued.get("correlation_id") == correlation_id:
+                del self._results[index]
+                return True
+        return False
 
     def replace_chart(self, frame: dict[str, Any], key: Any) -> bool:
         """Coalesce: replace a still-queued chart frame with ``key``.
@@ -461,6 +495,7 @@ class ServerChannel:
         enrolment: Any | None = None,
         manifest_tracker: ManifestTracker | None = None,
         dead_after_s: float = HEARTBEAT_DEAD_S,
+        result_ack_timeout_s: float = RESULT_ACK_TIMEOUT_S,
     ) -> None:
         self.ctx = ctx
         self.bus = bus  # kept for the local dashboard bus; the server channel no longer consumes it
@@ -532,6 +567,16 @@ class ServerChannel:
         self._pending_results: BoundedPendingQueue[dict[str, Any]] = DurableResultQueue(
             32, "channel/results", self._durable_store
         )
+        # Wave 40 result-ack bookkeeping: correlation_id → monotonic
+        # time of the last successful socket send still awaiting the
+        # Platform's ack, and the set of correlation ids with a copy
+        # currently queued on the outbound wire queue. A pending
+        # result is removed ONLY by its ack; the sent-at stamp drives
+        # the ack-timeout re-send, the queued set prevents duplicate
+        # wire copies piling up behind a slow send loop.
+        self.result_ack_timeout_s = result_ack_timeout_s
+        self._result_sent_at: dict[str, float] = {}
+        self._result_queued: set[str] = set()
         self._record_restart_recovery()
         # Consecutive WS-handshake auth failures (HTTP 401/403).
         # At MAX_WS_AUTH_FAILURES the channel asks enrolment to
@@ -1375,8 +1420,12 @@ class ServerChannel:
         # result that is ALSO in the pending queue — re-enqueueing
         # from the pending queue alone avoids duplicates.
         self._outbound.clear()
+        # Fresh session: every unacked result is re-sent below, so
+        # last session's send stamps / queued marks are stale.
+        self._result_sent_at.clear()
+        self._result_queued.clear()
         for result in self._pending_results.snapshot():
-            self._outbound.put_result(result)
+            self._put_result_outbound(result)
         # §4.1: a manifest the server has not seen yet goes out as a
         # manifest.update frame on (re)connect — e.g. after enrolment
         # posted it over REST the hash is already known and this is a
@@ -1491,6 +1540,9 @@ class ServerChannel:
             # when it did. Unchanged hash = no-op (tracker).
             self._maybe_send_manifest_update()
             self._refresh_queue_state()
+            # Wave 40: re-send results whose Platform ack is overdue
+            # (or that never reached the wire this session).
+            self._resend_unacked_results()
             # Keep history & journal synchronized on a 60 s cadence while registered.
             now_mono = time.monotonic()
             if (
@@ -1513,6 +1565,8 @@ class ServerChannel:
     async def _send_loop(self, ws: Any) -> None:
         while True:
             frame = await self._outbound.get()
+            if frame.get("event_type") == "action.result" and frame.get("correlation_id"):
+                self._result_queued.discard(str(frame["correlation_id"]))
             try:
                 await ws.send(json.dumps(frame, default=str))
             except Exception as exc:  # noqa: BLE001 — a failed send ends the session
@@ -1520,15 +1574,17 @@ class ServerChannel:
                 # Re-queue results (they persist in the pending queue
                 # anyway); chart frames are dropped — re-derivable.
                 if frame.get("event_type") == "action.result":
-                    self._outbound.put_result(frame)
+                    self._put_result_outbound(frame)
                 return
             self._refresh_queue_state()
-            if frame.get("event_type") == "action.result":
-                correlation = frame.get("correlation_id")
-                if correlation:
-                    self._pending_results.remove(
-                        lambda r, correlation=correlation: r.get("correlation_id") == correlation
-                    )
+            if frame.get("event_type") == "action.result" and frame.get("correlation_id"):
+                # Wave 40: a socket send is NOT delivery. The result
+                # stays in the durable pending queue until the
+                # Platform acks its command_id after ingest; the
+                # stamp drives the ack-timeout re-send. Deleting on
+                # send (the old behaviour) lost the result whenever
+                # the Platform crashed between send and ingest.
+                self._result_sent_at[str(frame["correlation_id"])] = time.monotonic()
 
     async def _chart_poll_loop(self) -> None:
         """Poll due chart subscriptions (§17.1) and enqueue deltas.
@@ -1714,7 +1770,66 @@ class ServerChannel:
 
     # ------------------------------------------------------------------
     def _enqueue_result(self, result: dict[str, Any]) -> None:
-        self._outbound.put_result(result)
+        self._put_result_outbound(result)
+
+    def _put_result_outbound(self, result: dict[str, Any]) -> None:
+        """Queue a result on the wire, tracking queued correlation
+        ids for the wave-40 ack bookkeeping. A frame dropped to make
+        room loses its queued mark — it stays in the pending queue
+        and the ack-timeout sweep re-queues it."""
+        dropped = self._outbound.put_result(result)
+        if dropped is not None and dropped.get("correlation_id"):
+            self._result_queued.discard(str(dropped["correlation_id"]))
+        if result.get("correlation_id"):
+            self._result_queued.add(str(result["correlation_id"]))
+
+    def _handle_result_ack(self, command_id: str) -> None:
+        """Platform ack for an ingested ``action.result`` (wave 40):
+        the ONLY event that removes the result from the durable
+        pending queue. A duplicate ack (the Platform acks duplicate
+        deliveries too) removes nothing and is harmless."""
+        removed = self._pending_results.remove(lambda r, command_id=command_id: r.get("correlation_id") == command_id)
+        self._result_sent_at.pop(command_id, None)
+        if self._outbound.remove_result(command_id):
+            self._result_queued.discard(command_id)
+        if removed:
+            logger.debug("[CHANNEL] action.result acked by Platform: command_id={}", command_id)
+        self._refresh_queue_state()
+
+    def _resend_unacked_results(self, now: float | None = None) -> int:
+        """Re-queue pending results that still owe the Platform a
+        delivery (wave 40): sent longer than ``result_ack_timeout_s``
+        ago with no ack, or never sent this session and not already
+        queued on the wire (dropped from a full outbound queue).
+        Returns how many were re-queued. Duplicate deliveries are
+        safe — the Platform dedupes and acks duplicates."""
+        now = time.monotonic() if now is None else now
+        resent = 0
+        pending_ids: set[str] = set()
+        for result in self._pending_results.snapshot():
+            correlation = result.get("correlation_id")
+            if not correlation:
+                continue
+            correlation = str(correlation)
+            pending_ids.add(correlation)
+            if correlation in self._result_queued:
+                continue
+            sent_at = self._result_sent_at.get(correlation)
+            if sent_at is not None and now - sent_at < self.result_ack_timeout_s:
+                continue
+            if sent_at is not None:
+                logger.warning(
+                    "[CHANNEL] no Platform ack for action.result command_id={} after {:.0f}s — re-sending",
+                    correlation,
+                    now - sent_at,
+                )
+            self._put_result_outbound(result)
+            resent += 1
+        # Prune stamps for results no longer pending (acked/evicted).
+        for correlation in list(self._result_sent_at):
+            if correlation not in pending_ids:
+                del self._result_sent_at[correlation]
+        return resent
 
     def _enqueue_chart(self, frame: dict[str, Any]) -> None:
         """Enqueue a chart frame under the §17.1.3 budget, adaptive.
@@ -1801,8 +1916,15 @@ class ServerChannel:
             if self._sync is not None:
                 asyncio.create_task(self._sync.handle_sync_request())
         elif mtype == "ack":
-            # Informational only (§5.2); the REST 200 ack is authoritative.
-            logger.debug("[CHANNEL] server ack for batch {}", msg.get("batch_id"))
+            if msg.get("command_id"):
+                # Wave 40: the Platform ingested this command's
+                # action.result — the result may finally leave the
+                # durable pending queue.
+                self._handle_result_ack(str(msg["command_id"]))
+            else:
+                # Batch ack: informational only (§5.2); the REST 200
+                # ack is authoritative.
+                logger.debug("[CHANNEL] server ack for batch {}", msg.get("batch_id"))
         elif mtype == "heartbeat":
             self._last_heartbeat_reply_at = time.monotonic()
             # Fix 8: measure the round-trip when (and only when) the
@@ -1926,6 +2048,12 @@ class ServerChannel:
                 error={"code": "HANDLER_CRASHED", "message": f"command handler crashed: {type(exc).__name__}"},
                 user_id=self._rest.user_id if self._rest is not None else None,
             )
+            # Wave 40: the crash result bypassed the executor's
+            # persist — put it in the durable pending queue too, so
+            # it survives until the Platform acks it like every
+            # other result (a send failure used to lose it at the
+            # next session's outbound clear).
+            self._pending_results.put(result, item_id=command_id)
         self._enqueue_result(result)
 
     # ------------------------------------------------------------------
