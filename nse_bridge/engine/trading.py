@@ -543,7 +543,8 @@ def _verify_sltp_applied(ctx: BridgeContext, ticket: int, sl: float, tp: float, 
     except BridgeError as exc:
         logger.error(
             "[MODIFY_SLTP] ticket={} readback after DONE failed: {} — outcome unverified",
-            ticket, exc.message,
+            ticket,
+            exc.message,
         )
         raise _unverified(
             "modify_sl_tp",
@@ -564,18 +565,25 @@ def _verify_sltp_applied(ctx: BridgeContext, ticket: int, sl: float, tp: float, 
         logger.error(
             "[MODIFY_SLTP] ticket={} DONE but broker SL/TP did NOT move: "
             "requested sl={} tp={} live sl={} tp={} (tol={})",
-            ticket, sl, tp, live_sl, live_tp, tol,
+            ticket,
+            sl,
+            tp,
+            live_sl,
+            live_tp,
+            tol,
         )
         raise _unverified(
             "modify_sl_tp",
             f"SL/TP modification for #{ticket} reported DONE but broker state "
             f"shows sl={live_sl} tp={live_tp}, not requested sl={sl} tp={tp} "
             "— outcome unverified, reconcile before retrying.",
-            {"ticket": ticket, "sl": sl, "tp": tp,
-             "verified_sl": live_sl, "verified_tp": live_tp},
+            {"ticket": ticket, "sl": sl, "tp": tp, "verified_sl": live_sl, "verified_tp": live_tp},
         )
     logger.info(
-        "[MODIFY_SLTP] ticket={} verified live sl={} tp={}", ticket, live_sl, live_tp,
+        "[MODIFY_SLTP] ticket={} verified live sl={} tp={}",
+        ticket,
+        live_sl,
+        live_tp,
     )
     return {"verified_sl": live_sl, "verified_tp": live_tp}
 

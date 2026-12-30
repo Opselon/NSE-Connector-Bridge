@@ -384,8 +384,12 @@ def test_executor_reports_expiry_as_queued_warn_event():
 
 def test_command_audit_info_is_queued_but_other_info_is_not():
     emitter = TelemetryEmitter("dev-1")
-    emitter.info("command.completed", component="server.commands",
-                 command_id="c1", details={"status": "executed", "operation": "modify_sl_tp"})
+    emitter.info(
+        "command.completed",
+        component="server.commands",
+        command_id="c1",
+        details={"status": "executed", "operation": "modify_sl_tp"},
+    )
     emitter.info("channel.connected", component="realtime.channel")
     assert len(emitter.queue) == 1
     assert emitter.queue.snapshot()[0].event_type == "command.completed"

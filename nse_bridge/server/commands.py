@@ -1106,14 +1106,19 @@ class CommandValidator:
         if expires <= self._clock():
             logger.warning(
                 "[COMMAND] {} {} rejected EXPIRED (expires_at={})",
-                envelope.command_id, envelope.operation_type, envelope.expires_at,
+                envelope.command_id,
+                envelope.operation_type,
+                envelope.expires_at,
             )
             return ValidationOutcome(rejection=RejectionReason.EXPIRED)
         # 3 — wrong device
         if envelope.device_id != self.device_id:
             logger.warning(
                 "[COMMAND] {} {} rejected WRONG_DEVICE (frame device={} ours={})",
-                envelope.command_id, envelope.operation_type, envelope.device_id, self.device_id,
+                envelope.command_id,
+                envelope.operation_type,
+                envelope.device_id,
+                self.device_id,
             )
             return ValidationOutcome(rejection=RejectionReason.WRONG_DEVICE)
         # 4 — wrong account (fail closed when no account is bound)
@@ -1121,7 +1126,10 @@ class CommandValidator:
         if bound is None or envelope.account_id != bound:
             logger.warning(
                 "[COMMAND] {} {} rejected WRONG_ACCOUNT (frame account={} bound={})",
-                envelope.command_id, envelope.operation_type, envelope.account_id, bound,
+                envelope.command_id,
+                envelope.operation_type,
+                envelope.account_id,
+                bound,
             )
             return ValidationOutcome(rejection=RejectionReason.WRONG_ACCOUNT)
         # 5 — allowlist (5a: modify_pending capability gate, §17.4;
@@ -1139,7 +1147,9 @@ class CommandValidator:
         if envelope.operation_type not in allowed:
             logger.warning(
                 "[COMMAND] {} {} rejected UNSUPPORTED_OPERATION (protocol_version={!r})",
-                envelope.command_id, envelope.operation_type, envelope.protocol_version,
+                envelope.command_id,
+                envelope.operation_type,
+                envelope.protocol_version,
             )
             if envelope.operation_type in V2_ONLY_OPERATIONS and not negotiation.negotiated:
                 logger.warning(
@@ -1176,8 +1186,10 @@ class CommandValidator:
         if not (self.entitlements.position_manager and self.entitlements.auto_trade):
             logger.warning(
                 "[COMMAND] {} {} rejected AUTO_TRADE_NOT_ENABLED (position_manager={} auto_trade={})",
-                envelope.command_id, envelope.operation_type,
-                self.entitlements.position_manager, self.entitlements.auto_trade,
+                envelope.command_id,
+                envelope.operation_type,
+                self.entitlements.position_manager,
+                self.entitlements.auto_trade,
             )
             return ValidationOutcome(rejection=RejectionReason.AUTO_TRADE_NOT_ENABLED)
         # 7 — replay (only a SUCCESSFUL validation consumes the id).
@@ -1186,7 +1198,8 @@ class CommandValidator:
         if not self.replay_cache.try_consume(envelope.command_id):
             logger.warning(
                 "[COMMAND] {} {} rejected REPLAYED (already consumed)",
-                envelope.command_id, envelope.operation_type,
+                envelope.command_id,
+                envelope.operation_type,
             )
             return ValidationOutcome(rejection=RejectionReason.REPLAYED)
         return ValidationOutcome(envelope=envelope)
@@ -1537,14 +1550,26 @@ class CommandExecutor:
         }
         # Local log line for every command outcome (shipped too when
         # WARNING/ERROR; the telemetry event below is the DB record).
-        log = logger.info if execution.state in (
-            CommandState.COMPLETED, CommandState.PARTIALLY_COMPLETED,
-        ) else logger.warning
+        log = (
+            logger.info
+            if execution.state
+            in (
+                CommandState.COMPLETED,
+                CommandState.PARTIALLY_COMPLETED,
+            )
+            else logger.warning
+        )
         log(
             "[COMMAND_AUDIT] {} {} ticket={} status={} state={} sl={} tp={} retcode={} error={}",
-            execution.command_id, details["operation"], details["ticket"],
-            details["status"], details["state"], details["sl"], details["tp"],
-            details["retcode"], details["error_cause"],
+            execution.command_id,
+            details["operation"],
+            details["ticket"],
+            details["status"],
+            details["state"],
+            details["sl"],
+            details["tp"],
+            details["retcode"],
+            details["error_cause"],
         )
         telemetry = self.telemetry
         if telemetry is not None:
@@ -1552,38 +1577,49 @@ class CommandExecutor:
             error_code = error.get("code")
             if state is CommandState.COMPLETED:
                 telemetry.info(
-                    "command.completed", component="server.commands",
-                    command_id=execution.command_id, details=details,
+                    "command.completed",
+                    component="server.commands",
+                    command_id=execution.command_id,
+                    details=details,
                 )
             elif state is CommandState.PARTIALLY_COMPLETED:
                 telemetry.info(
-                    "command.partially_completed", component="server.commands",
+                    "command.partially_completed",
+                    component="server.commands",
                     command_id=execution.command_id,
-                    details={**details, "partial": True,
-                             "closed_volume": payload.get("closed_volume"),
-                             "remaining_volume": payload.get("remaining_volume")},
+                    details={
+                        **details,
+                        "partial": True,
+                        "closed_volume": payload.get("closed_volume"),
+                        "remaining_volume": payload.get("remaining_volume"),
+                    },
                 )
             elif state is CommandState.UNKNOWN:
                 telemetry.error(
-                    "command.unknown", component="server.commands",
+                    "command.unknown",
+                    component="server.commands",
                     command_id=execution.command_id,
                     error_code=error_code or "TRADE_UNVERIFIED",
                     details={**details, "recovery": "reconcile MT5 state before any retry; never blind-retry"},
                 )
             elif state is CommandState.EXPIRED:
                 telemetry.warn(
-                    "command.expired", component="server.commands",
+                    "command.expired",
+                    component="server.commands",
                     command_id=execution.command_id,
-                    error_code=error_code or "Expired", details=details,
+                    error_code=error_code or "Expired",
+                    details=details,
                 )
             elif state is CommandState.FAILED:
                 # rejected (validation/gate) vs mcp_failed (broker):
                 # both must land in the DB, broker failures as ERROR.
                 emit = telemetry.error if details["status"] == "mcp_failed" else telemetry.warn
                 emit(
-                    "command.failed", component="server.commands",
+                    "command.failed",
+                    component="server.commands",
                     command_id=execution.command_id,
-                    error_code=error_code, details=details,
+                    error_code=error_code,
+                    details=details,
                 )
         self._record_recent(frame, execution, result)
         return execution, result
