@@ -173,6 +173,11 @@ class _FakeMt5:
                     pos.volume = remaining
             elif pos is not None and retcode == 10036 and not self.close_10036_keeps_position:
                 del self.positions[int(request["position"])]
+        elif action == self.TRADE_ACTION_SLTP and "position" in request:
+            pos = self.positions.get(int(request["position"]))
+            if pos is not None and retcode in (10009, 10025):
+                pos.sl = float(request.get("sl") or 0.0)
+                pos.tp = float(request.get("tp") or 0.0)
         elif action == self.TRADE_ACTION_PENDING:
             ticket = self._next_order_ticket
             self._next_order_ticket += 1

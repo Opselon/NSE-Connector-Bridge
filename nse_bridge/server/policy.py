@@ -556,7 +556,7 @@ class PolicyMoveExecutor:
             "installed_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
             "source": "direct_command",
         }
-        logger.info(
+        logger.warning(
             "[POLICY] direct rule installed ticket={} kind={} rule={} (source command path)",
             int(ticket),
             kind,
@@ -682,6 +682,7 @@ class PolicyMoveExecutor:
                     record.denial_reason = denied.reason
                     record.completed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
                     self._history.append(record.to_dict())
+                    self._emit(record)
                 return record
             record.envelope_version = envelope.version
         self._in_flight.add(ticket)
@@ -804,11 +805,24 @@ class PolicyMoveExecutor:
                     details=details,
                 )
             elif record.status == "failed":
-                self.telemetry.warn(
+                self.telemetry.error(
                     "policy.move.failed",
                     component="server.policy",
                     correlation_id=record.decision_id,
                     error_code=record.error_code,
+                    details=details,
+                )
+            elif record.status == "refused" and (
+                # Mechanical no-ops repeat every poll (2 s) — shipping
+                # each would flood the DB (a direct trailing rule stays
+                # installed, Codex review P2). Gate denials ship.
+                record.denial_reason not in ("no_tighter_stop", "no_better_tp")
+            ):
+                self.telemetry.warn(
+                    "policy.move.refused",
+                    component="server.policy",
+                    correlation_id=record.decision_id,
+                    error_code=record.denial_reason,
                     details=details,
                 )
         except Exception:  # noqa: BLE001 — telemetry must never break execution

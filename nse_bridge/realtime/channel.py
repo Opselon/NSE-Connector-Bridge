@@ -1660,12 +1660,12 @@ class ServerChannel:
                 with mt5_priority_scope(MT5_PRIORITY_BACKGROUND):
                     positions = await run_in_threadpool(fetch_positions, self.ctx)
             except Exception as exc:  # noqa: BLE001 — a poll failure must not kill the session
-                logger.debug("[POLICY] position read for policy evaluation failed: {}", type(exc).__name__)
+                logger.warning("[POLICY] position read for policy evaluation failed: {}", type(exc).__name__)
                 continue
             try:
                 await self._policy.poll_once(positions)
             except Exception as exc:  # noqa: BLE001
-                logger.debug("[POLICY] policy evaluation failed: {}", type(exc).__name__)
+                logger.warning("[POLICY] policy evaluation failed: {}", type(exc).__name__)
 
     def _warn_chart_tick(self, kind: str, message: str, *args: Any) -> None:
         """WARN a subscription-poll tick problem, throttled per kind.
@@ -1988,9 +1988,13 @@ class ServerChannel:
             # is rejected — fail closed.
             if self._policy is not None:
                 self._policy.handle_envelope_frame(msg)
+            else:
+                logger.warning("[CHANNEL] policy.envelope received but policy service is not wired — envelope dropped")
         else:
-            # Unknown frames are silently ignored, never fatal (§5.2).
-            logger.debug("[CHANNEL] ignored server message type={}", mtype)
+            # Unknown frames are ignored, never fatal (§5.2) — but
+            # never silently: an unhandled server frame type is a
+            # contract drift the Platform DB must show.
+            logger.warning("[CHANNEL] ignored unknown server message type={}", mtype)
 
     async def _handle_chart_request(self, msg: dict[str, Any]) -> None:
         """Answer one ``chart.request`` (§17.1.1) on a background task.
@@ -2040,6 +2044,10 @@ class ServerChannel:
 
     async def _handle_command(self, msg: dict[str, Any]) -> None:
         if self._executor is None:
+            logger.error(
+                "[CHANNEL] command {} received but executor is not wired — command dropped, no result will be sent",
+                msg.get("command_id"),
+            )
             return
         command_id = str(msg.get("command_id") or "")
         started = datetime.now(UTC)

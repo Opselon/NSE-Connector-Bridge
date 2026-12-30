@@ -149,10 +149,14 @@ class _CapturingTelemetry:
 
     def __init__(self):
         self.warned: list[tuple[str, dict]] = []
+        self.errored: list[tuple[str, dict]] = []
         self.informed: list[tuple[str, dict]] = []
 
     def warn(self, event_type, **kwargs):
         self.warned.append((event_type, kwargs))
+
+    def error(self, event_type, **kwargs):
+        self.errored.append((event_type, kwargs))
 
     def info(self, event_type, **kwargs):
         self.informed.append((event_type, kwargs))
@@ -341,7 +345,7 @@ def test_executed_move_is_emitted_as_warn_with_decision_id(tmp_path):
     assert kwargs["details"]["envelope_version"] == 7
 
 
-def test_failed_move_is_emitted_as_warn(tmp_path):
+def test_failed_move_is_emitted_as_error(tmp_path):
     fake = _FakeMt5(positions=[_position(sl=1.0900)])
     fake.symbol_info = lambda name: SimpleNamespace(
         name=name, point=0.0, digits=5, trade_tick_size=0.00001, filling_mode=3
@@ -351,8 +355,8 @@ def test_failed_move_is_emitted_as_warn(tmp_path):
     service = PolicyService(ctx, telemetry=telemetry)
     service.handle_envelope_frame(_envelope_frame())
     asyncio_run(service.poll_once(list(fake.positions.values())))
-    assert len(telemetry.warned) == 1
-    event_type, kwargs = telemetry.warned[0]
+    assert len(telemetry.errored) == 1
+    event_type, kwargs = telemetry.errored[0]
     assert event_type == "policy.move.failed"
     assert kwargs["error_code"] == "POLICY_POINT_UNKNOWN"
 

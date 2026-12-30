@@ -14,8 +14,10 @@ Level rules (binding):
 - WARN — important operational problems; queued for delivery.
 - INFO — only meaningful lifecycle events (connect, enrolment,
   command terminal state, ...). INFO events are logged locally and
-  are NEVER queued for delivery: the server must not be flooded with
-  success logs.
+  are NOT queued for delivery, EXCEPT command/policy audit events
+  (``command.*`` / ``policy.*``): every server command's terminal
+  outcome must reach the Platform DB (owner order 2026-12-31 — a
+  risk-free command that silently did not apply left no log).
 - DEBUG — local diagnostic mode only, disabled by default
   (``BridgeSettings.diagnostic_mode``, env
   ``NSE_BRIDGE_DIAGNOSTIC_MODE``). Dropped silently when off.
@@ -475,7 +477,8 @@ class DiagnosticQueue:
 class TelemetryEmitter:
     """Builds, redacts, logs, and queues structured telemetry events.
 
-    INFO events are local-only (never queued); WARN/ERROR events go
+    INFO events are local-only (never queued) except command/policy
+    audit events, which ARE queued; WARN/ERROR events go
     into the bounded :class:`DiagnosticQueue`; ERROR additionally
     triggers an immediate delivery attempt when a sink is attached.
     DEBUG events exist only when ``diagnostic_mode`` is on.
@@ -554,9 +557,11 @@ class TelemetryEmitter:
             logger.debug(log_message)
         else:
             logger.info(log_message)
-        if severity == INFO:
-            # Meaningful lifecycle events only, local log — NEVER
-            # queued for delivery (no success-log flooding).
+        if severity == INFO and not event_type.startswith(("command.", "policy.")):
+            # Meaningful lifecycle events only, local log — not queued
+            # for delivery (no success-log flooding). Command/policy
+            # audit INFO falls through to the queue: the Platform DB
+            # must hold every server command's terminal outcome.
             self.info_local_only += 1
             return event
         self.queue.put(event)

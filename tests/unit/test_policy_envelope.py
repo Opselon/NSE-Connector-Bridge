@@ -100,6 +100,7 @@ class _FakeMt5:
         self.send_calls += 1
         if request.get("action") == self.TRADE_ACTION_SLTP:
             self.positions[request["position"]].sl = float(request["sl"])
+            self.positions[request["position"]].tp = float(request["tp"])
         return SimpleNamespace(retcode=10009, order=0, deal=0, price=0.0, volume=0.0, comment="")
 
 

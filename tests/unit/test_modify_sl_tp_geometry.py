@@ -330,3 +330,34 @@ def test_no_tick_fails_closed_without_send(tmp_path: Path):
     assert excinfo.value.code is ErrorCode.MT5_CALL_FAILED
     assert fake.send_calls == 0
     assert fake.check_calls == 0
+
+
+@pytest.mark.unit
+def test_modify_done_but_sl_not_moved_is_unverified_not_success(tmp_path: Path):
+    """Owner bug 2026-12-31: broker reports DONE, stop never moved,
+    no log. Readback verification must turn that into
+    TRADE_UNVERIFIED, never a silent executed."""
+    fake = _FakeMt5()
+
+    def lying_send(request):
+        # Report DONE without applying the SL/TP to the position.
+        fake.send_calls += 1
+        return SimpleNamespace(retcode=10009, order=0, deal=8000001, price=0.0, volume=0.0, comment="")
+
+    fake.order_send = lying_send  # type: ignore[method-assign]
+    ctx = _ctx(fake, tmp_path)
+    with pytest.raises(BridgeError) as excinfo:
+        modify_position_sltp(ctx, LONG_TICKET, 1.0950, 1.1100)
+    assert excinfo.value.code == ErrorCode.TRADE_UNVERIFIED
+    assert "did NOT move" in excinfo.value.message or "not requested" in excinfo.value.message
+    assert fake.positions[LONG_TICKET].sl == 1.0900
+
+
+@pytest.mark.unit
+def test_modify_done_and_applied_returns_verified_sl_tp(tmp_path: Path):
+    fake = _FakeMt5()
+    ctx = _ctx(fake, tmp_path)
+    result = modify_position_sltp(ctx, LONG_TICKET, 1.0950, 1.1150)
+    assert result["status"] == "done"
+    assert result["verified_sl"] == 1.0950
+    assert result["verified_tp"] == 1.1150

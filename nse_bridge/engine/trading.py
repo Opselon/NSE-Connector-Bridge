@@ -528,6 +528,76 @@ def validate_modify_sl_tp_geometry(
     return reasons
 
 
+def _verify_sltp_applied(ctx: BridgeContext, ticket: int, sl: float, tp: float, symbol: str) -> dict[str, Any]:
+    """Read the position back after a DONE/NO_CHANGES modify and prove
+    the broker SL/TP actually hold the requested values (owner bug
+    2026-12-31: a risk-free modify reported executed while the stop
+    had not moved, with no log anywhere). A mismatch — or a position
+    that vanished / cannot be read — raises TRADE_UNVERIFIED so the
+    command layer reconciles against MT5 truth and the failure lands
+    in the Platform DB as an ERROR, never a silent success.
+    Tolerance: half a broker digit-step on each leg (the broker
+    rounds 3528.286276902 to its symbol digits)."""
+    try:
+        pos = fetch_position(ctx, ticket)
+    except BridgeError as exc:
+        logger.error(
+            "[MODIFY_SLTP] ticket={} readback after DONE failed: {} — outcome unverified",
+            ticket,
+            exc.message,
+        )
+        raise _unverified(
+            "modify_sl_tp",
+            f"SL/TP modification for #{ticket} reported DONE but the position "
+            f"could not be read back ({exc.message}) — outcome unverified.",
+            {"ticket": ticket, "sl": sl, "tp": tp},
+        ) from exc
+    live_sl = float(_f(pos, "sl", 0.0) or 0.0)
+    live_tp = float(_f(pos, "tp", 0.0) or 0.0)
+    # Per-leg broker digit precision (Codex review P2): requested
+    # 3528.286276902 lands as 3528.29 on a 2-digit symbol — half a
+    # digit-step per leg, never inflated by the other leg's price.
+    try:
+        spec = require_symbol_info(ctx, symbol)
+        digits = int(getattr(spec, "digits", 0) or 0)
+    except Exception:  # noqa: BLE001 — fallback tolerance below
+        digits = 0
+    if digits > 0:
+        tol = 0.5 * (10**-digits) + 1e-9
+        tol_sl = tol_tp = tol
+    else:
+        tol_sl = max(abs(float(sl)) * 5e-6, 1e-5)
+        tol_tp = max(abs(float(tp)) * 5e-6, 1e-5)
+        tol = max(tol_sl, tol_tp)
+    sl_ok = abs(live_sl - float(sl)) <= tol_sl
+    tp_ok = abs(live_tp - float(tp)) <= tol_tp
+    if not (sl_ok and tp_ok):
+        logger.error(
+            "[MODIFY_SLTP] ticket={} DONE but broker SL/TP did NOT move: "
+            "requested sl={} tp={} live sl={} tp={} (tol={})",
+            ticket,
+            sl,
+            tp,
+            live_sl,
+            live_tp,
+            tol,
+        )
+        raise _unverified(
+            "modify_sl_tp",
+            f"SL/TP modification for #{ticket} reported DONE but broker state "
+            f"shows sl={live_sl} tp={live_tp}, not requested sl={sl} tp={tp} "
+            "— outcome unverified, reconcile before retrying.",
+            {"ticket": ticket, "sl": sl, "tp": tp, "verified_sl": live_sl, "verified_tp": live_tp},
+        )
+    logger.info(
+        "[MODIFY_SLTP] ticket={} verified live sl={} tp={}",
+        ticket,
+        live_sl,
+        live_tp,
+    )
+    return {"verified_sl": live_sl, "verified_tp": live_tp}
+
+
 def modify_position_sltp(
     ctx: BridgeContext,
     ticket: int,
@@ -653,12 +723,14 @@ def modify_position_sltp(
                 retcode,
                 {"ticket": ticket, "no_changes": True, "attempts": attempt},
             )
+            verified = _verify_sltp_applied(ctx, ticket, float(sl), float(tp), symbol)
             return {
                 "status": "done",
                 "ticket": ticket,
                 "symbol": symbol,
                 "sl": sl,
                 "tp": tp,
+                **verified,
                 "retcode": retcode,
                 "retcode_label": translate_retcode(retcode),
                 "no_changes": True,
@@ -673,12 +745,14 @@ def modify_position_sltp(
                 retcode,
                 {"ticket": ticket, "attempts": attempt},
             )
+            verified = _verify_sltp_applied(ctx, ticket, float(sl), float(tp), symbol)
             return {
                 "status": "done",
                 "ticket": ticket,
                 "symbol": symbol,
                 "sl": sl,
                 "tp": tp,
+                **verified,
                 "retcode": retcode,
                 "retcode_label": translate_retcode(retcode),
                 "attempts": attempt,
