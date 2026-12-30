@@ -589,3 +589,16 @@ def test_close_command_result_preserves_all_broker_facts(tmp_path):
     # The result was persisted for reconnect delivery (§6.5).
     assert len(results) == 1
     assert results.snapshot()[0]["correlation_id"] == frame["command_id"]
+
+
+def test_recovered_position_payload_carries_ticket_and_fill_price():
+    from types import SimpleNamespace as NS
+
+    from nse_bridge.engine.trading import _execution_payload
+
+    pos = NS(ticket=9001234, price_open=3521.66, volume=0.23, comment="NSE_OPEN", magic=0, type=1, time=0)
+    payload = _execution_payload(pos, "XAUUSD", recovered=True)
+    assert payload["status"] == "done"
+    assert payload["order_ticket"] == 9001234
+    assert payload["position_ticket"] == 9001234
+    assert payload["price"] == 3521.66
