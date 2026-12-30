@@ -62,6 +62,25 @@ few seconds so a key entered at runtime via Settings takes effect),
 and exits on ``FAILED_AUTH`` or when the stop event is set. It never
 blocks app start: the lifespan runs it as a background task, and the
 local GUI + MT5 keep working while the Platform is down.
+
+Entitlements are NOT enrol-time constants. The Platform resolves
+them live (plan, bound MT5 account — e.g. the demo carve-out that
+grants ``auto_trade``/``position_manager`` only once a demo account
+is bound), so a snapshot taken at enrolment goes stale the moment
+the account binds or the plan changes: on 2026-12-30 enrolment ran
+11 s before the demo account bound, the cached entitlements stayed
+``false``, and the Bridge rejected a server-authorized SELL locally
+with ``AutoTradeNotEnabled`` until a manual restart. While
+``REGISTERED`` the supervisor therefore re-runs ``validate-key``
+every ``ENTITLEMENT_REFRESH_INTERVAL_S`` and immediately when
+``request_entitlement_refresh`` is called (the WS channel calls it
+on first account bind / account switch). Refresh failure policy is
+fail-closed and explicit: a transient failure keeps the last known
+entitlements only until they are ``ENTITLEMENT_MAX_STALE_S`` old,
+then they reset to the secure defaults (all disabled) until a
+refresh succeeds; a fatal auth failure clears them at once and
+terminal-fails the key (``FAILED_AUTH``, §3.1). A failed refresh
+never widens permissions.
 """
 
 from __future__ import annotations
@@ -78,6 +97,7 @@ from loguru import logger
 from ..secrets import is_valid_device_key
 from .errors import ServerError
 from .manifest import ManifestTracker, build_manifest
+from .rest import Entitlements
 
 if TYPE_CHECKING:
     from ..engine.common import BridgeContext
@@ -118,6 +138,22 @@ FAILED_SLOW_RETRY_S = 60.0
 #: REST client (~4 × 30 s request timeout + backoff ≈ 125 s), so a
 #: genuinely slow re-enrolment is never interrupted.
 VALIDATING_STALE_S = 180.0
+#: How often entitlements are re-resolved via validate-key while
+#: REGISTERED. Entitlements depend on live server state (bound MT5
+#: account, plan), not just the key, so the enrol-time snapshot must
+#: not be trusted for the whole session (2026-12-30 incident: enrol
+#: 11 s before the demo account bound → cached auto_trade=false →
+#: server-authorized trade rejected locally). 60 s bounds the stale
+#: window after any bind/plan change even if no event trigger fires;
+#: the account bind/switch trigger refreshes immediately.
+ENTITLEMENT_REFRESH_INTERVAL_S = 60.0
+#: Fail-closed staleness bound: if no validate-key refresh has
+#: succeeded for this long, cached entitlements reset to the secure
+#: defaults (all disabled) until a refresh succeeds. A transient
+#: refresh failure inside the bound keeps the last known values
+#: (never widens them); past the bound the Bridge must not keep
+#: authorizing trades on permissions the server may have revoked.
+ENTITLEMENT_MAX_STALE_S = 900.0
 
 
 class EnrolmentState(str):
@@ -199,6 +235,8 @@ class EnrolmentManager:
         manifest_tracker: ManifestTracker | None = None,
         slow_retry_s: float = FAILED_SLOW_RETRY_S,
         validating_stale_s: float = VALIDATING_STALE_S,
+        entitlement_refresh_s: float = ENTITLEMENT_REFRESH_INTERVAL_S,
+        entitlement_max_stale_s: float = ENTITLEMENT_MAX_STALE_S,
     ) -> None:
         self._ctx = ctx
         self._rest = rest_client
@@ -207,6 +245,8 @@ class EnrolmentManager:
         self._jitter = jitter
         self._slow_retry_s = slow_retry_s
         self._validating_stale_s = validating_stale_s
+        self._entitlement_refresh_s = entitlement_refresh_s
+        self._entitlement_max_stale_s = entitlement_max_stale_s
         # TelemetryEmitter (ARCHITECTURE-CONTRACT §8), optional.
         self.telemetry = telemetry if telemetry is not None else getattr(ctx, "telemetry", None)
         # Manifest tracker (§4.1): shared with the WS channel so the
@@ -239,6 +279,16 @@ class EnrolmentManager:
         # The supervisor owns every enrol_once call, so this event is
         # the only way to ask for a revalidation from outside.
         self._revalidate_event = asyncio.Event()
+        # Set by request_entitlement_refresh(): the bound MT5 account
+        # appeared/changed, so server-resolved entitlements may have
+        # changed with it (demo carve-out, per-account plan) — the
+        # supervisor re-runs validate-key immediately instead of
+        # waiting for the periodic refresh.
+        self._entitlement_refresh_event = asyncio.Event()
+        # Monotonic time of the last successful validate-key (enrol,
+        # re-auth cache refresh, or entitlement refresh); None = never.
+        # Drives the fail-closed staleness bound.
+        self._entitlements_refreshed_at: float | None = None
         # Per-waiter state events: every state transition wakes all
         # current waiters (the WS channel gate, the supervisor's park
         # loop). The old 100 ms state polls burned ~40k wakeups/hour
@@ -287,6 +337,9 @@ class EnrolmentManager:
             "last_success_at": status.last_success_at,
             "session_expires_at": self.session_expires_at,
             "user_id": getattr(self._rest, "user_id", None),
+            # Live entitlements the command validator will enforce
+            # right now (refreshed periodically / on account bind).
+            "entitlements": asdict(self._rest.entitlements),
         }
 
     # ------------------------------------------------------------------
@@ -465,6 +518,7 @@ class EnrolmentManager:
             "entitlements": asdict(result.entitlements),
             "validated_at": datetime.now(UTC).isoformat(),
         }
+        self._entitlements_refreshed_at = time.monotonic()
 
     async def enrol_once(self) -> bool:
         """One enrolment attempt: validate-key → register-device.
@@ -547,6 +601,79 @@ class EnrolmentManager:
         logger.warning("[ENROL] revalidation requested (repeated WS auth failures) — re-enrolling")
         return True
 
+    def request_entitlement_refresh(self, reason: str = "account_change") -> bool:
+        """Ask the supervisor to re-resolve entitlements now.
+
+        Called by the WS channel when the bound MT5 account first
+        appears or switches: entitlements are resolved server-side
+        against the bound account (e.g. the demo carve-out), so the
+        enrol-time snapshot can be wrong from the moment the account
+        binds. Only honoured while REGISTERED — before that, the
+        enrolment attempt itself resolves fresh entitlements.
+        Returns True when the supervisor was woken.
+        """
+        if self._status.state != EnrolmentState.REGISTERED:
+            return False
+        self._entitlement_refresh_event.set()
+        logger.info("[ENROL] entitlement refresh requested ({})", reason)
+        return True
+
+    async def refresh_entitlements(self) -> bool:
+        """Re-resolve entitlements via validate-key (§3.1), in place.
+
+        No register-device: the device session is untouched, only the
+        server-resolved subscription/entitlements snapshot updates
+        (the command validator reads ``rest.entitlements`` live, so
+        the new values authorize the very next command). Returns
+        True on success. Failure policy (fail-closed, never widens):
+
+        - fatal auth (401/403): entitlements cleared immediately and
+          the key terminal-fails (FAILED_AUTH, §3.1 — no retry with
+          the same key);
+        - transient (5xx/429/transport): last known entitlements are
+          kept only while younger than ``ENTITLEMENT_MAX_STALE_S``;
+          past that bound they reset to the secure defaults until a
+          refresh succeeds. The state stays REGISTERED so the
+          periodic refresh keeps retrying.
+        """
+        previous = self._rest.entitlements
+        try:
+            result = await self._rest.validate_key()
+        except Exception as exc:  # noqa: BLE001 — refresh must never crash the supervisor
+            if isinstance(exc, ServerError) and (exc.is_fatal_auth or exc.http_status in (401, 403)):
+                self._rest.entitlements = Entitlements()
+                self._ctx.validate_key_result = None
+                return self._classify_failure(exc, "validate-key (entitlement refresh)")
+            refreshed_at = self._entitlements_refreshed_at
+            age_s = None if refreshed_at is None else time.monotonic() - refreshed_at
+            if age_s is None or age_s > self._entitlement_max_stale_s:
+                self._rest.entitlements = Entitlements()
+                logger.error(
+                    "[ENROL] entitlement refresh failed ({}) and cached entitlements are {} — "
+                    "reset to secure defaults until a refresh succeeds (fail-closed)",
+                    type(exc).__name__,
+                    "never refreshed" if age_s is None else f"{age_s:.0f}s old",
+                )
+            else:
+                logger.warning(
+                    "[ENROL] entitlement refresh failed ({}) — keeping last known entitlements "
+                    "({:.0f}s old, fail-closed bound {:.0f}s)",
+                    type(exc).__name__,
+                    age_s,
+                    self._entitlement_max_stale_s,
+                )
+            return False
+        self._store_validate_result(result)
+        if result.entitlements != previous:
+            logger.info(
+                "[ENROL] entitlements refreshed: auto_trade {} → {}, position_manager {} → {}",
+                previous.auto_trade,
+                result.entitlements.auto_trade,
+                previous.position_manager,
+                result.entitlements.position_manager,
+            )
+        return True
+
     async def _publish_manifest(self) -> None:
         """POST the §4.1 manifest if its hash changed. Never raises."""
         try:
@@ -613,19 +740,7 @@ class EnrolmentManager:
         entitlements match the freshly-registered state."""
         try:
             result = await self._rest.validate_key()
-            self._ctx.validate_key_result = {
-                "valid": True,
-                "user_id": result.user_id,
-                "subscription": dict(result.subscription or {}),
-                "entitlements": {
-                    "history_sync": result.entitlements.history_sync,
-                    "ai_coach": result.entitlements.ai_coach,
-                    "position_manager": result.entitlements.position_manager,
-                    "auto_trade": result.entitlements.auto_trade,
-                    "max_devices": result.entitlements.max_devices,
-                    "max_accounts": result.entitlements.max_accounts,
-                },
-            }
+            self._store_validate_result(result)
             logger.info(
                 "[ENROL] post-reauth validate-key OK — entitlements cached (user={})",
                 result.user_id,
@@ -657,7 +772,12 @@ class EnrolmentManager:
         self._status.attempts = 0
         self._transient_failures = 0
         self._revalidate_event.clear()
+        self._entitlement_refresh_event.clear()
+        self._entitlements_refreshed_at = None
         self._ctx.validate_key_result = None
+        # The old key's entitlements must not authorize anything under
+        # the new key before it enrols (fail-closed).
+        self._rest.entitlements = Entitlements()
         self._set_state(EnrolmentState.NOT_CONFIGURED)
         logger.info("[ENROL] new API key configured — re-enrolling from scratch")
         self._ensure_supervisor_running()
@@ -694,10 +814,11 @@ class EnrolmentManager:
         stop: asyncio.Event,
         *,
         timeout: float | None = None,
-        extra_event: asyncio.Event | None = None,
+        extra_event: asyncio.Event | tuple[asyncio.Event, ...] | None = None,
     ) -> str:
-        """Sleep until the state changes, ``stop`` is set, the optional
-        ``extra_event`` fires, or ``timeout`` elapses (no polling).
+        """Sleep until the state changes, ``stop`` is set, one of the
+        optional ``extra_event``\\ s fires, or ``timeout`` elapses
+        (no polling).
 
         Returns what woke the wait: ``"state"``, ``"stop"``,
         ``"extra"``, or ``"timeout"``.
@@ -706,10 +827,13 @@ class EnrolmentManager:
         wait_task = asyncio.create_task(waiter.wait())
         stop_task = asyncio.create_task(stop.wait())
         tasks = {wait_task, stop_task}
-        extra_task = None
+        extra_tasks: set[asyncio.Task[bool]] = set()
         if extra_event is not None:
-            extra_task = asyncio.create_task(extra_event.wait())
-            tasks.add(extra_task)
+            events = extra_event if isinstance(extra_event, tuple) else (extra_event,)
+            for event in events:
+                extra_task = asyncio.create_task(event.wait())
+                extra_tasks.add(extra_task)
+                tasks.add(extra_task)
         try:
             done, _pending = await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -720,7 +844,7 @@ class EnrolmentManager:
             self._state_waiters.discard(waiter)
         if stop_task in done:
             return "stop"
-        if extra_task is not None and extra_task in done:
+        if extra_tasks & done:
             return "extra"
         if wait_task in done:
             return "state"
@@ -750,9 +874,12 @@ class EnrolmentManager:
 
         - Unconfigured → NOT_CONFIGURED, re-check every few seconds.
         - REGISTERED → park until the state moves (a re-auth
-          notification, a new key, stop) or a revalidation is
-          requested (``request_revalidation`` — repeated WS-auth
-          failures); a revalidation re-runs enrol_once.
+          notification, a new key, stop), a revalidation is requested
+          (``request_revalidation`` — repeated WS-auth failures;
+          re-runs enrol_once), an entitlement refresh is requested
+          (``request_entitlement_refresh`` — account bind/switch), or
+          the periodic entitlement-refresh interval elapses; the
+          latter two re-run validate-key only.
         - VALIDATING → park, but never forever: if VALIDATING lasts
           longer than VALIDATING_STALE_S the supervisor drives an
           enrolment attempt itself, so a re-auth whose completion
@@ -774,13 +901,27 @@ class EnrolmentManager:
                 continue
             state = self._status.state
             if state == EnrolmentState.REGISTERED:
-                # Park until the state moves or a revalidation is
-                # requested — woken by state events, no polling.
-                woke = await self._wait_state_change(stop, extra_event=self._revalidate_event)
-                if woke == "extra":
+                # Park until the state moves, a revalidation or an
+                # entitlement refresh is requested, or the periodic
+                # entitlement-refresh interval elapses — woken by
+                # events, the timeout is the refresh cadence (the
+                # enrol-time entitlement snapshot goes stale when the
+                # account binds or the plan changes; see module
+                # docstring).
+                woke = await self._wait_state_change(
+                    stop,
+                    timeout=self._entitlement_refresh_s,
+                    extra_event=(self._revalidate_event, self._entitlement_refresh_event),
+                )
+                if stop.is_set():
+                    continue
+                if self._revalidate_event.is_set():
                     self._revalidate_event.clear()
-                    if not stop.is_set():
-                        await self.enrol_once()
+                    self._entitlement_refresh_event.clear()
+                    await self.enrol_once()
+                elif woke in ("extra", "timeout"):
+                    self._entitlement_refresh_event.clear()
+                    await self.refresh_entitlements()
                 continue
             if state == EnrolmentState.VALIDATING:
                 # Park with a watchdog deadline: a VALIDATING that

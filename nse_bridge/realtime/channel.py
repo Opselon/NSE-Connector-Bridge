@@ -669,6 +669,39 @@ class ServerChannel:
         login = self.ctx.driver.connection_state_dict().get("login")
         return str(login) if login is not None else None
 
+    def _note_bound_login(self, login: str | None) -> None:
+        """React to the bound MT5 login observed on a heartbeat tick.
+
+        - First bind (None → login) or switch (login A → B): the
+          server resolves entitlements against the bound account
+          (e.g. the demo carve-out), so ask enrolment to re-resolve
+          them immediately. Enrolment can legitimately run BEFORE
+          the account binds — without this trigger the enrol-time
+          snapshot (auto_trade=false) rejected server-authorized
+          trades until a manual restart (2026-12-30 incident). The
+          periodic entitlement refresh is the backstop.
+        - Switch only (§7.3): invalidate pending old-account
+          commands and trigger a fresh sync (account → positions →
+          history), one sync at a time — the check runs on EVERY
+          heartbeat tick, and two ticks during a long sync must not
+          spawn concurrent history fetches.
+        """
+        if login is not None and login != self._last_login:
+            if self._last_login is None:
+                logger.info("[CHANNEL] MT5 account bound ({}) — refreshing entitlements", login)
+                reason = "account_bind"
+            else:
+                logger.warning("[CHANNEL] MT5 account switched {} → {} — fresh sync (§7.3)", self._last_login, login)
+                reason = "account_switch"
+                if self._sync is not None:
+                    self._sync.reset_for_account_switch()
+                    if self._account_switch_sync_task is None or self._account_switch_sync_task.done():
+                        self._account_switch_sync_task = asyncio.create_task(self._sync.handle_sync_request())
+            request_refresh = getattr(self._enrolment, "request_entitlement_refresh", None)
+            if callable(request_refresh):
+                request_refresh(reason)
+        self._last_login = login
+
     # ------------------------------------------------------------------
     # B2 state machine: heartbeat timestamps + queue/send-gate state.
     # Every heartbeat — WS or REST — is recorded here, as an epoch
@@ -1520,20 +1553,9 @@ class ServerChannel:
                 except Exception as exc:  # noqa: BLE001 — close failure still ends the session
                     logger.debug("[CHANNEL] ws.close after heartbeat timeout failed: {}", type(exc).__name__)
                 return
-            # Account-switch detection (§7.3): a changed bound login
-            # invalidates pending old-account commands and triggers a
-            # fresh sync (account → positions → history). One sync at
-            # a time: the check runs on EVERY heartbeat tick, and two
-            # ticks during a long sync must not spawn concurrent
-            # history fetches.
-            login = self._bound_account_id()
-            if login is not None and self._last_login is not None and login != self._last_login:
-                logger.warning("[CHANNEL] MT5 account switched {} → {} — fresh sync (§7.3)", self._last_login, login)
-                if self._sync is not None:
-                    self._sync.reset_for_account_switch()
-                    if self._account_switch_sync_task is None or self._account_switch_sync_task.done():
-                        self._account_switch_sync_task = asyncio.create_task(self._sync.handle_sync_request())
-            self._last_login = login
+            # Account bind/switch detection (§7.3 + entitlement
+            # refresh): see _note_bound_login.
+            self._note_bound_login(self._bound_account_id())
             # §4.1: the registry can only change mid-session if the
             # command set changes under the running bridge — check
             # each heartbeat tick and send a manifest.update frame
