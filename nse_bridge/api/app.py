@@ -327,7 +327,8 @@ def create_app(ctx: BridgeContext) -> FastAPI:
                 "ws_state": channel.get("ws_state"),
             }
 
-        log_capture.attach(telemetry, status_provider=_diagnostics_status)
+        if getattr(ctx.settings, "enable_log_shipping", True):
+            log_capture.attach(telemetry, status_provider=_diagnostics_status)
         app.state.log_capture = log_capture
         # Spec §16: the sync checkpoint survives restarts — restored
         # here at startup, persisted on every advance (sync.py).

@@ -331,6 +331,9 @@ class BridgeSettings(BaseSettings):
     # when this is on (default off, ARCHITECTURE-CONTRACT §8).
     # Env: NSE_BRIDGE_DIAGNOSTIC_MODE=1.
     diagnostic_mode: bool = False
+    # Ship ERROR/WARNING logs to Platform DB via diagnostics API.
+    # Default ON (Mehrad 2026-12-31); env NSE_BRIDGE_ENABLE_LOG_SHIPPING=0 disables.
+    enable_log_shipping: bool = True
     log_dir: str = ""  # default <data_dir>/logs
 
     # --- gui ------------------------------------------------------------
@@ -427,6 +430,7 @@ def persist_settings(settings: BridgeSettings) -> None:
         "mt5_server",
         "log_level",
         "diagnostic_mode",
+        "enable_log_shipping",
         "gui_mode",
         "broker_utc_offset_minutes",
         # P2-1: the §17.4/§17.5 gate flags are persisted so a PUT

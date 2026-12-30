@@ -59,8 +59,10 @@ import hashlib
 import re
 import threading
 import time
+import traceback as traceback_mod
 from collections import deque
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from loguru import logger
@@ -84,6 +86,7 @@ __all__ = [
 #: the upload.
 MAX_MESSAGE_CHARS = 500
 MAX_EXCEPTION_CHARS = 300
+MAX_TRACEBACK_CHARS = 2000
 
 #: Same-signature forwarding window (see module docstring).
 THROTTLE_WINDOW_S = 60.0
@@ -137,22 +140,39 @@ def _component_for(message: str, logger_name: str) -> str:
     return component or "bridge"
 
 
-def _exception_parts(record: dict[str, Any]) -> tuple[str | None, str | None]:
-    """(exception type name, scrubbed exception message) for a record."""
+def _exception_parts(record: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """(type name, scrubbed message, scrubbed truncated traceback)."""
     exc = record.get("exception")
     if not exc:
-        return None, None
-    # loguru RecordException(type, value, traceback); a plain
-    # sys.exc_info() tuple has the same shape.
+        return None, None, None
     try:
-        exc_type, exc_value = exc[0], exc[1]
+        exc_type, exc_value, exc_tb = exc[0], exc[1], exc[2] if len(exc) > 2 else None
     except (TypeError, IndexError, KeyError):
-        return None, None
+        return None, None, None
     if exc_type is None:
-        return None, None
+        return None, None, None
     type_name = getattr(exc_type, "__name__", None) or str(exc_type)
     message = scrub_message(str(exc_value), MAX_EXCEPTION_CHARS) if exc_value is not None else None
-    return type_name, message or None
+    tb_text = None
+    if exc_tb is not None:
+        try:
+            tb_text = scrub_message(
+                "".join(traceback_mod.format_exception(exc_type, exc_value, exc_tb)),
+                MAX_TRACEBACK_CHARS,
+            )
+        except Exception:  # noqa: BLE001
+            tb_text = None
+    return type_name, message or None, tb_text
+
+
+def _occurred_at(record: dict[str, Any]) -> str:
+    """Original record time as ISO-8601 UTC (buffered boot events
+    keep their real occurrence time, not flush time)."""
+    raw = record.get("time")
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo else raw.replace(tzinfo=UTC)
+        return dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 class LogCapture:
@@ -254,7 +274,7 @@ class LogCapture:
             return False
 
         component = _component_for(message, logger_name)
-        error_code, exception_message = _exception_parts(record)
+        error_code, exception_message, traceback_text = _exception_parts(record)
         clean_message = scrub_message(message)
         signature = "|".join([severity, component, error_code or "", _DIGITS_RE.sub("#", clean_message)])
 
@@ -271,13 +291,29 @@ class LogCapture:
                 self._prune_locked(now)
             emitter = self._emitter
 
-        details: dict[str, Any] = {"message": clean_message, "logger": logger_name}
+        fingerprint = hashlib.sha256(signature.encode()).hexdigest()
+        details: dict[str, Any] = {
+            "message": clean_message,
+            "logger": logger_name,
+            "level": getattr(level, "name", str(level or "")),
+            "occurred_at": _occurred_at(record),
+            "fingerprint": fingerprint,
+        }
+        extra = record.get("extra")
+        if isinstance(extra, dict) and extra:
+            details["context"] = sanitize_payload(
+                {str(k): v for k, v in extra.items() if v is None or isinstance(v, (str, bool, int, float))}
+            )
         function = record.get("function")
         line = record.get("line")
         if function:
             details["source"] = f"{function}:{line}" if line else str(function)
         if exception_message:
             details["exception"] = exception_message
+        if error_code:
+            details["exception_type"] = error_code
+        if traceback_text:
+            details["traceback"] = traceback_text
         if suppressed_count:
             details["suppressed_count"] = suppressed_count
         if emitter is not None:
@@ -288,7 +324,7 @@ class LogCapture:
             "event_type": f"log.{component}",
             "component": component,
             "error_code": error_code,
-            "correlation_id": "log-" + hashlib.sha256(signature.encode()).hexdigest()[:12],
+            "correlation_id": "log-" + fingerprint[:12],
             "details": sanitize_payload(details),
         }
         self.captured += 1

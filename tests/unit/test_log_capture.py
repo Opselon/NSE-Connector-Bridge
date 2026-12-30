@@ -317,3 +317,29 @@ def test_emitter_enriches_every_event_with_version_and_platform():
     assert event is not None
     assert event.sanitized_details["bridge_version"] == "0.0.0-test"
     assert event.sanitized_details["platform"] == "test-os"
+
+
+def test_structured_fields_level_occurred_at_fingerprint_context_traceback():
+    from datetime import UTC, datetime
+
+    capture, _emitter, sink = _attached()
+    try:
+        raise ValueError("boom token=supersecretvalue")
+    except ValueError:
+        import sys
+
+        exc_info = sys.exc_info()
+    record = _record("[BOOT] failed hard", level="CRITICAL", exception=exc_info)
+    record["time"] = datetime(2026, 12, 31, 0, 48, tzinfo=UTC)
+    record["extra"] = {"symbol": "XAUUSD", "password": "supersecretvalue", "nested": {"x": 1}}
+    assert capture.handle_record(record)
+    details = sink.received[0].sanitized_details
+    assert details["level"] == "CRITICAL"
+    assert details["occurred_at"] == "2026-12-31T00:48:00+00:00".replace("+00:00", "Z")
+    assert len(details["fingerprint"]) == 64
+    assert details["exception_type"] == "ValueError"
+    assert "ValueError" in details["traceback"]
+    assert "supersecretvalue" not in str(details)
+    assert details["context"]["symbol"] == "XAUUSD"
+    assert "nested" not in details["context"]
+    assert details["bridge_version"] == "1.5.9"
