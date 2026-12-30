@@ -814,10 +814,9 @@ class PolicyMoveExecutor:
                 )
             elif record.status == "refused" and (
                 # Mechanical no-ops repeat every poll (2 s) — shipping
-                # each would flood the DB. Direct-command rules and
-                # gate denials are one-shot intent: always ship those.
-                str(record.rule_id).startswith("direct-")
-                or record.denial_reason not in ("no_tighter_stop", "no_better_tp")
+                # each would flood the DB (a direct trailing rule stays
+                # installed, Codex review P2). Gate denials ship.
+                record.denial_reason not in ("no_tighter_stop", "no_better_tp")
             ):
                 self.telemetry.warn(
                     "policy.move.refused",

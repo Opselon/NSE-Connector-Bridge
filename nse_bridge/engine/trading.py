@@ -554,13 +554,23 @@ def _verify_sltp_applied(ctx: BridgeContext, ticket: int, sl: float, tp: float, 
         ) from exc
     live_sl = float(_f(pos, "sl", 0.0) or 0.0)
     live_tp = float(_f(pos, "tp", 0.0) or 0.0)
-    # Broker digit rounding tolerance without an extra symbol_info
-    # IPC: requested 3528.286276902 lands as 3528.29 (diff 0.0037);
-    # 5e-6 relative covers 2/3/5-digit rounding on XAU/JPY/FX while
-    # an unapplied stop differs by ~the full R distance.
-    tol = max(abs(float(sl)) * 5e-6, abs(float(tp)) * 5e-6, 1e-5)
-    sl_ok = abs(live_sl - float(sl)) <= tol
-    tp_ok = abs(live_tp - float(tp)) <= tol
+    # Per-leg broker digit precision (Codex review P2): requested
+    # 3528.286276902 lands as 3528.29 on a 2-digit symbol — half a
+    # digit-step per leg, never inflated by the other leg's price.
+    try:
+        spec = require_symbol_info(ctx, symbol)
+        digits = int(getattr(spec, "digits", 0) or 0)
+    except Exception:  # noqa: BLE001 — fallback tolerance below
+        digits = 0
+    if digits > 0:
+        tol = 0.5 * (10**-digits) + 1e-9
+        tol_sl = tol_tp = tol
+    else:
+        tol_sl = max(abs(float(sl)) * 5e-6, 1e-5)
+        tol_tp = max(abs(float(tp)) * 5e-6, 1e-5)
+        tol = max(tol_sl, tol_tp)
+    sl_ok = abs(live_sl - float(sl)) <= tol_sl
+    tp_ok = abs(live_tp - float(tp)) <= tol_tp
     if not (sl_ok and tp_ok):
         logger.error(
             "[MODIFY_SLTP] ticket={} DONE but broker SL/TP did NOT move: "
