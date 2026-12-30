@@ -553,17 +553,11 @@ def _verify_sltp_applied(ctx: BridgeContext, ticket: int, sl: float, tp: float, 
         ) from exc
     live_sl = float(_f(pos, "sl", 0.0) or 0.0)
     live_tp = float(_f(pos, "tp", 0.0) or 0.0)
-    try:
-        spec = require_symbol_info(ctx, symbol)
-        point = float(getattr(spec, "point", 0.0) or 0.0)
-    except Exception:  # noqa: BLE001 — tolerance fallback below
-        point = 0.0
-    tol = max(point, 1e-9)
-    # Broker digit rounding: requested 3528.286276902 lands as
-    # 3528.29 (2-digit XAUUSD) — up to half a digit-step (5 points
-    # at point=0.001... digit step = 10*point when point is the
-    # 3rd decimal). Allow one full digit-step, never more.
-    tol = max(10 * point, 1e-9) if point > 0 else 1e-6
+    # Broker digit rounding tolerance without an extra symbol_info
+    # IPC: requested 3528.286276902 lands as 3528.29 (diff 0.0037);
+    # 5e-6 relative covers 2/3/5-digit rounding on XAU/JPY/FX while
+    # an unapplied stop differs by ~the full R distance.
+    tol = max(abs(float(sl)) * 5e-6, abs(float(tp)) * 5e-6, 1e-5)
     sl_ok = abs(live_sl - float(sl)) <= tol
     tp_ok = abs(live_tp - float(tp)) <= tol
     if not (sl_ok and tp_ok):

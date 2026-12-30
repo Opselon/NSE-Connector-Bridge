@@ -122,7 +122,10 @@ class _FakeMt5:
         if retcode == 10009 and ticket is not None and int(ticket) in self.positions:
             pos = self.positions[int(ticket)]
             vol = float(request.get("volume") or 0.0)
-            if vol + 1e-9 >= float(pos.volume):
+            if request.get("action") == self.TRADE_ACTION_SLTP:
+                pos.sl = float(request.get("sl") or 0.0)
+                pos.tp = float(request.get("tp") or 0.0)
+            elif vol + 1e-9 >= float(pos.volume):
                 del self.positions[int(ticket)]
             else:
                 pos.volume = float(pos.volume) - vol
@@ -281,8 +284,10 @@ def test_modify_caches_constants_and_filling_across_calls(ctx):
     # modify: the geometry is checked against the CURRENT market.
     assert _op_calls(ctx, "symbol_info") == 3
     assert _op_calls(ctx, "symbol_info_tick") == 2
-    # Position fetch + order_check still fresh per modify (untouched).
-    assert _op_calls(ctx, "positions_get") == 2
+    # Position fetch + order_check still fresh per modify; the
+    # post-DONE readback verification (2026-12-31 risk-free bug)
+    # adds one positions_get per modify: 2 fetches + 2 readbacks.
+    assert _op_calls(ctx, "positions_get") == 4
     assert _op_calls(ctx, "order_check") == 2
     assert _op_calls(ctx, "order_send_sltp") == 2
 
