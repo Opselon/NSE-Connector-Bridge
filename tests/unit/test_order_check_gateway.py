@@ -593,6 +593,7 @@ def test_close_command_result_preserves_all_broker_facts(tmp_path):
 
 def test_recovered_position_payload_carries_ticket_and_fill_price():
     from types import SimpleNamespace as NS
+
     from nse_bridge.engine.trading import _execution_payload
     pos = NS(ticket=9001234, price_open=3521.66, volume=0.23, comment="NSE_OPEN", magic=0, type=1, time=0)
     payload = _execution_payload(pos, "XAUUSD", recovered=True)
