@@ -278,15 +278,22 @@ class TradeExecutionResponse(BaseModel):
 
 
 def _execution_payload(raw: Any, symbol: str, *, recovered: bool = False) -> dict[str, Any]:
-    retcode = int(_f(raw, "retcode", 0))
+    retcode = int(_f(raw, "retcode", 0) or 0)
+    # Recovered fills carry a live POSITION row (ticket/price_open),
+    # not an OrderSendResult (order/deal/price). Reading only the
+    # latter shipped null ticket+price to the server, so trade
+    # notifications showed "Ticket: — / Entry: market".
+    ticket = int(_f(raw, "order", 0) or _f(raw, "ticket", 0) or 0) or None
+    price = _f(raw, "price") or _f(raw, "price_open")
     return {
-        "status": "done" if retcode == TRADE_RETCODE_DONE else "unknown",
+        "status": "done" if recovered or retcode == TRADE_RETCODE_DONE else "unknown",
         "symbol": symbol,
-        "order_ticket": int(_f(raw, "order", 0) or 0) or None,
+        "order_ticket": ticket,
+        "position_ticket": ticket,
         "deal_ticket": int(_f(raw, "deal", 0) or 0) or None,
         "retcode": retcode,
-        "retcode_label": translate_retcode(retcode),
-        "price": _f(raw, "price"),
+        "retcode_label": translate_retcode(retcode) if retcode else "DONE - recovered live position",
+        "price": price,
         "volume": _f(raw, "volume"),
         "comment": _f(raw, "comment"),
         "ambiguous_fill_recovered": recovered,
