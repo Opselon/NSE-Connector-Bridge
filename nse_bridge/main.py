@@ -510,7 +510,7 @@ def _boot(args: argparse.Namespace, settings, progress: StartupProgress) -> _Boo
             settings.resolved_log_dir,
             settings.log_level,
             extra_sink=ctx.logs.sink,
-            capture_sink=log_capture.sink if settings.enable_log_shipping else None,
+            capture_sink=log_capture.sink if getattr(settings, "enable_log_shipping", True) else None,
         )
         if settings.diagnostic_mode:
             logger.info("[BOOT] diagnostic mode ON: DEBUG telemetry enabled, log level {}", settings.log_level)
