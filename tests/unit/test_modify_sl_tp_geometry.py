@@ -338,7 +338,6 @@ def test_modify_done_but_sl_not_moved_is_unverified_not_success(tmp_path: Path):
     no log. Readback verification must turn that into
     TRADE_UNVERIFIED, never a silent executed."""
     fake = _FakeMt5()
-    orig_send = fake.order_send
 
     def lying_send(request):
         # Report DONE without applying the SL/TP to the position.
