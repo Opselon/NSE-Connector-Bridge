@@ -1534,7 +1534,10 @@ class CommandExecutor:
             "status": result.get("status") if isinstance(result, dict) else None,
             "state": execution.state.value,
             "operation": operation.get("type"),
-            "ticket": operation.get("ticket") or payload.get("ticket"),
+            "ticket": operation.get("ticket")
+            or payload.get("position_ticket")
+            or (payload.get("ticket") if str(payload.get("ticket")) not in ("0", "None") else None)
+            or payload.get("deal_ticket"),
             "symbol": operation.get("symbol") or payload.get("symbol"),
             "side": operation.get("side"),
             "volume": operation.get("volume") or payload.get("volume"),
@@ -1576,14 +1579,18 @@ class CommandExecutor:
             state = execution.state
             error_code = error.get("code")
             if state is CommandState.COMPLETED:
-                telemetry.info(
+                # WARN, not INFO: live prod 2026-12-31 showed INFO
+                # diagnostics rows vanishing from the DB while WARN
+                # rows persist — the audit must be durable (same
+                # precedent as policy.move.executed).
+                telemetry.warn(
                     "command.completed",
                     component="server.commands",
                     command_id=execution.command_id,
                     details=details,
                 )
             elif state is CommandState.PARTIALLY_COMPLETED:
-                telemetry.info(
+                telemetry.warn(
                     "command.partially_completed",
                     component="server.commands",
                     command_id=execution.command_id,
