@@ -382,8 +382,9 @@ def test_executor_reports_expiry_as_queued_warn_event():
     assert event.sanitized_details["ticket"] == "9000001"
 
 
-def test_command_audit_info_is_queued_but_other_info_is_not():
-    emitter = TelemetryEmitter("dev-1")
+def test_no_info_or_debug_is_queued_only_warn_error():
+    # Owner order 2026-12-31: only WARNING/ERROR enter the DB.
+    emitter = TelemetryEmitter("dev-1", diagnostic_mode=True)
     emitter.info(
         "command.completed",
         component="server.commands",
@@ -391,6 +392,9 @@ def test_command_audit_info_is_queued_but_other_info_is_not():
         details={"status": "executed", "operation": "modify_sl_tp"},
     )
     emitter.info("channel.connected", component="realtime.channel")
-    assert len(emitter.queue) == 1
-    assert emitter.queue.snapshot()[0].event_type == "command.completed"
-    assert emitter.info_local_only == 1
+    emitter.debug("channel.frame", component="realtime.channel")
+    assert len(emitter.queue) == 0
+    assert emitter.info_local_only == 3
+    emitter.warn("command.expired", component="server.commands")
+    emitter.error("command.failed", component="server.commands")
+    assert [e.severity for e in emitter.queue.snapshot()] == ["WARN", "ERROR"]
