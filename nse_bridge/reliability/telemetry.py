@@ -477,8 +477,9 @@ class DiagnosticQueue:
 class TelemetryEmitter:
     """Builds, redacts, logs, and queues structured telemetry events.
 
-    INFO events are local-only (never queued) except command/policy
-    audit events, which ARE queued; WARN/ERROR events go
+    Only WARN/ERROR events are queued for the Platform DB (owner
+    order 2026-12-31: no INFO/DEBUG in the database); INFO/DEBUG
+    events are local-only. WARN/ERROR events go
     into the bounded :class:`DiagnosticQueue`; ERROR additionally
     triggers an immediate delivery attempt when a sink is attached.
     DEBUG events exist only when ``diagnostic_mode`` is on.
@@ -557,11 +558,11 @@ class TelemetryEmitter:
             logger.debug(log_message)
         else:
             logger.info(log_message)
-        if severity == INFO and not event_type.startswith(("command.", "policy.")):
-            # Meaningful lifecycle events only, local log — not queued
-            # for delivery (no success-log flooding). Command/policy
-            # audit INFO falls through to the queue: the Platform DB
-            # must hold every server command's terminal outcome.
+        if severity not in (WARN, ERROR):
+            # Owner order 2026-12-31: only WARNING/ERROR enter the
+            # Platform DB. INFO (incl. command/policy success audit)
+            # and DEBUG stay in the local log only; command failures
+            # still arrive as WARN/ERROR.
             self.info_local_only += 1
             return event
         self.queue.put(event)
