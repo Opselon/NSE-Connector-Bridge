@@ -342,4 +342,4 @@ def test_structured_fields_level_occurred_at_fingerprint_context_traceback():
     assert "supersecretvalue" not in str(details)
     assert details["context"]["symbol"] == "XAUUSD"
     assert "nested" not in details["context"]
-    assert details["bridge_version"] == "1.5.10"
+    assert details["bridge_version"] == "1.5.11"
