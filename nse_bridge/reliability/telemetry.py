@@ -613,7 +613,7 @@ class TelemetryEmitter:
             self.info_local_only += 1
             return event
         self.queue.put(event)
-        if severity == ERROR and self.sink is not None:
+        if severity == ERROR and self.sink is not None and self._drain_lock.acquire(blocking=False):
             # ERROR reports immediately when possible — on a daemon
             # thread, never on the caller's (often the event loop,
             # via log capture): the sink is synchronous HTTP with a
@@ -621,20 +621,19 @@ class TelemetryEmitter:
             # heartbeat. Single-flight: a drain already running
             # picks this event up on its next pass / the periodic
             # drain, so a burst of ERRORs spawns one thread.
-            if self._drain_lock.acquire(blocking=False):
-                threading.Thread(
-                    target=self._drain_in_background,
-                    name="telemetry-error-drain",
-                    daemon=True,
-                ).start()
+            threading.Thread(
+                target=self._drain_in_background,
+                name="telemetry-error-drain",
+                daemon=True,
+            ).start()
         return event
 
     def _drain_in_background(self) -> None:
         try:
             if self.sink is not None:
                 self.queue.drain(self.sink)
-        except Exception:  # noqa: BLE001 — background drain must never crash the process
-            pass
+        except Exception as exc:  # noqa: BLE001 — background drain must never crash the process
+            logger.warning("[TELEMETRY] background drain failed: {}", type(exc).__name__)
         finally:
             self._drain_lock.release()
 
