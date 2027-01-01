@@ -321,6 +321,10 @@ class DiagnosticQueue:
         self.backoff_cap_s = backoff_cap_s
         self._clock = clock or time.monotonic
         self._items: deque[_QueuedEvent] = deque()
+        # Entries claimed by a drain whose send is in flight: out of
+        # _items (so no second drain sends them) but still queued
+        # for bound/dedup/durable-record purposes until finalized.
+        self._inflight: list[_QueuedEvent] = []
         self._keys: set[str] = set()
         self._lock = threading.Lock()
         self.evicted = 0
@@ -331,7 +335,7 @@ class DiagnosticQueue:
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._items)
+            return len(self._items) + len(self._inflight)
 
     @staticmethod
     def dedup_key(event: TelemetryEvent) -> str:
@@ -388,8 +392,13 @@ class DiagnosticQueue:
             if key in self._keys:
                 self.deduped += 1
                 deduped = True
+            elif len(self._items) + len(self._inflight) >= self.max_items and not self._items:
+                # Full of in-flight sends only: nothing evictable, so
+                # the bound wins and this event is dropped (counted).
+                self.evicted += 1
+                deduped = True
             else:
-                if len(self._items) >= self.max_items:
+                if len(self._items) + len(self._inflight) >= self.max_items:
                     evicted = self._items.popleft()
                     self._keys.discard(evicted.dedup_key)
                     self.evicted += 1
@@ -445,6 +454,7 @@ class DiagnosticQueue:
                 else:
                     claimed.append(entry)
             self._items = remaining
+            self._inflight.extend(claimed)
         self._log_expired(expired)
         delivered = 0
         for entry in claimed:
@@ -454,6 +464,7 @@ class DiagnosticQueue:
                 logger.warning("[TELEMETRY] diagnostics sink failed: {}", type(exc).__name__)
                 accepted = False
             with self._lock:
+                self._inflight.remove(entry)
                 if accepted:
                     self._keys.discard(entry.dedup_key)
                     self.delivered += 1
@@ -482,7 +493,7 @@ class DiagnosticQueue:
 
     def snapshot(self) -> list[TelemetryEvent]:
         with self._lock:
-            return [entry.event for entry in self._items]
+            return [entry.event for entry in (*self._items, *self._inflight)]
 
     def records(self) -> list[dict[str, Any]]:
         """Queue contents as persistable records (event + dedup key +
@@ -498,13 +509,13 @@ class DiagnosticQueue:
                     "attempts": entry.attempts,
                     "event": entry.event.to_dict(),
                 }
-                for entry in self._items
+                for entry in (*self._items, *self._inflight)
             ]
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "queued": len(self._items),
+                "queued": len(self._items) + len(self._inflight),
                 "max_items": self.max_items,
                 "ttl_s": self.ttl_s,
                 "delivered": self.delivered,
