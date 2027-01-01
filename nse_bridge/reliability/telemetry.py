@@ -321,6 +321,10 @@ class DiagnosticQueue:
         self.backoff_cap_s = backoff_cap_s
         self._clock = clock or time.monotonic
         self._items: deque[_QueuedEvent] = deque()
+        # Entries claimed by a drain whose send is in flight: out of
+        # _items (so no second drain sends them) but still queued
+        # for bound/dedup/durable-record purposes until finalized.
+        self._inflight: list[_QueuedEvent] = []
         self._keys: set[str] = set()
         self._lock = threading.Lock()
         self.evicted = 0
@@ -331,7 +335,7 @@ class DiagnosticQueue:
 
     def __len__(self) -> int:
         with self._lock:
-            return len(self._items)
+            return len(self._items) + len(self._inflight)
 
     @staticmethod
     def dedup_key(event: TelemetryEvent) -> str:
@@ -343,7 +347,12 @@ class DiagnosticQueue:
             ]
         )
 
-    def _purge_expired_locked(self) -> None:
+    def _purge_expired_locked(self) -> list[_QueuedEvent]:
+        # Never log while holding the queue lock: a log call can
+        # re-enter telemetry via log capture -> queue.put(), which
+        # needs this lock. Callers log returned entries after
+        # releasing it.
+        expired: list[_QueuedEvent] = []
         kept: deque[_QueuedEvent] = deque()
         for entry in self._items:
             # Age is wall-clock time since the event was emitted;
@@ -355,44 +364,64 @@ class DiagnosticQueue:
             if age > self.ttl_s:
                 self._keys.discard(entry.dedup_key)
                 self.expired += 1
-                logger.warning(
-                    "[TELEMETRY] diagnostic event expired undelivered: event_type={} error_code={}",
-                    entry.event.event_type,
-                    entry.event.error_code,
-                )
+                expired.append(entry)
             else:
                 kept.append(entry)
         self._items = kept
+        return expired
+
+    @staticmethod
+    def _log_expired(expired: list[_QueuedEvent]) -> None:
+        for entry in expired:
+            logger.warning(
+                "[TELEMETRY] diagnostic event expired undelivered: event_type={} error_code={}",
+                entry.event.event_type,
+                entry.event.error_code,
+            )
 
     def put(self, event: TelemetryEvent) -> bool:
         """Queue ``event`` for delivery. Returns False when the event
         was deduplicated against an entry already queued."""
         now = self._clock()
         key = self.dedup_key(event)
+        expired: list[_QueuedEvent] = []
+        evicted: _QueuedEvent | None = None
+        deduped = False
         with self._lock:
-            self._purge_expired_locked()
+            expired = self._purge_expired_locked()
             if key in self._keys:
                 self.deduped += 1
-                logger.debug(
-                    "[TELEMETRY] deduped diagnostic event: event_type={} error_code={}",
-                    event.event_type,
-                    event.error_code,
-                )
-                return False
-            if len(self._items) >= self.max_items:
-                evicted = self._items.popleft()
-                self._keys.discard(evicted.dedup_key)
+                deduped = True
+            elif len(self._items) + len(self._inflight) >= self.max_items and not self._items:
+                # Full of in-flight sends only: nothing evictable, so
+                # the bound wins and this event is dropped (counted).
                 self.evicted += 1
-                logger.warning(
-                    "[TELEMETRY] diagnostic queue full (max {}): evicted oldest "
-                    "event_type={} error_code={} — it was never delivered",
-                    self.max_items,
-                    evicted.event.event_type,
-                    evicted.event.error_code,
-                )
-            self._items.append(_QueuedEvent(event=event, dedup_key=key, next_attempt_at=now))
-            self._keys.add(key)
-            return True
+                deduped = True
+            else:
+                if len(self._items) + len(self._inflight) >= self.max_items:
+                    evicted = self._items.popleft()
+                    self._keys.discard(evicted.dedup_key)
+                    self.evicted += 1
+                self._items.append(_QueuedEvent(event=event, dedup_key=key, next_attempt_at=now))
+                self._keys.add(key)
+        # Log only after releasing the lock (see _purge_expired_locked).
+        self._log_expired(expired)
+        if deduped:
+            logger.debug(
+                "[TELEMETRY] deduped diagnostic event: event_type={} error_code={}",
+                event.event_type,
+                event.error_code,
+            )
+            return False
+        if evicted is not None:
+            logger.warning(
+                "[TELEMETRY] diagnostic queue full (max {}): evicted oldest "
+                "event_type={} error_code={} — it was never delivered",
+                self.max_items,
+                evicted.event.event_type,
+                evicted.event.error_code,
+            )
+        return True
 
     def drain(self, sink: DiagnosticsSink) -> int:
         """Attempt delivery of every due entry via ``sink``.
@@ -402,21 +431,40 @@ class DiagnosticQueue:
         purged (counted). A sink that returns False for everything
         (e.g. :class:`NullDiagnosticsSink`, the no-sink default)
         delivers nothing and the queue drains by TTL — by design.
+
+        The queue lock is NEVER held while ``sink.send`` runs
+        (2027-01-01 hang): a drain could hold it across up to
+        ``max_items`` synchronous HTTP uploads (10 s timeout each
+        on a half-dead network), and every thread that logged a
+        WARNING meanwhile blocked in log capture -> ``queue.put``
+        waiting for this lock — heartbeat, health endpoint and
+        channel all froze together. Due entries are claimed under
+        the lock, sent outside it, then finalized under it; their
+        dedup keys stay registered while claimed so a concurrent
+        duplicate still collapses.
         """
         now = self._clock()
-        delivered = 0
         with self._lock:
-            self._purge_expired_locked()
+            expired = self._purge_expired_locked()
+            claimed: list[_QueuedEvent] = []
             remaining: deque[_QueuedEvent] = deque()
             for entry in self._items:
                 if entry.next_attempt_at > now:
                     remaining.append(entry)
-                    continue
-                try:
-                    accepted = sink.send(entry.event)
-                except Exception as exc:  # noqa: BLE001 — a sink failure never kills the drain
-                    logger.warning("[TELEMETRY] diagnostics sink failed: {}", type(exc).__name__)
-                    accepted = False
+                else:
+                    claimed.append(entry)
+            self._items = remaining
+            self._inflight.extend(claimed)
+        self._log_expired(expired)
+        delivered = 0
+        for entry in claimed:
+            try:
+                accepted = sink.send(entry.event)
+            except Exception as exc:  # noqa: BLE001 — a sink failure never kills the drain
+                logger.warning("[TELEMETRY] diagnostics sink failed: {}", type(exc).__name__)
+                accepted = False
+            with self._lock:
+                self._inflight.remove(entry)
                 if accepted:
                     self._keys.discard(entry.dedup_key)
                     self.delivered += 1
@@ -426,22 +474,26 @@ class DiagnosticQueue:
                 if entry.attempts >= self.max_attempts:
                     self._keys.discard(entry.dedup_key)
                     self.failed += 1
-                    logger.warning(
-                        "[TELEMETRY] diagnostic event abandoned after {} attempts: event_type={} error_code={}",
-                        entry.attempts,
-                        entry.event.event_type,
-                        entry.event.error_code,
-                    )
-                    continue
-                backoff = min(self.backoff_base_s * (2 ** (entry.attempts - 1)), self.backoff_cap_s)
-                entry.next_attempt_at = now + backoff
-                remaining.append(entry)
-            self._items = remaining
+                    abandoned = entry
+                else:
+                    abandoned = None
+                if abandoned is None:
+                    backoff = min(self.backoff_base_s * (2 ** (entry.attempts - 1)), self.backoff_cap_s)
+                    entry.next_attempt_at = self._clock() + backoff
+                    self._items.append(entry)
+            if abandoned is not None:
+                # Logged after the lock is released (see above).
+                logger.warning(
+                    "[TELEMETRY] diagnostic event abandoned after {} attempts: event_type={} error_code={}",
+                    abandoned.attempts,
+                    abandoned.event.event_type,
+                    abandoned.event.error_code,
+                )
         return delivered
 
     def snapshot(self) -> list[TelemetryEvent]:
         with self._lock:
-            return [entry.event for entry in self._items]
+            return [entry.event for entry in (*self._items, *self._inflight)]
 
     def records(self) -> list[dict[str, Any]]:
         """Queue contents as persistable records (event + dedup key +
@@ -457,13 +509,13 @@ class DiagnosticQueue:
                     "attempts": entry.attempts,
                     "event": entry.event.to_dict(),
                 }
-                for entry in self._items
+                for entry in (*self._items, *self._inflight)
             ]
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
             return {
-                "queued": len(self._items),
+                "queued": len(self._items) + len(self._inflight),
                 "max_items": self.max_items,
                 "ttl_s": self.ttl_s,
                 "delivered": self.delivered,
@@ -504,6 +556,12 @@ class TelemetryEmitter:
         self.emitted = 0
         self.info_local_only = 0
         self.debug_dropped = 0
+        # Single-flight guard for the ERROR immediate drain, which
+        # runs on a daemon thread (see emit): an ERROR is often
+        # logged from the event-loop thread, and a synchronous HTTP
+        # upload there stalls heartbeat/health for the full sink
+        # timeout on a half-dead network.
+        self._drain_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     def emit(
@@ -566,10 +624,29 @@ class TelemetryEmitter:
             self.info_local_only += 1
             return event
         self.queue.put(event)
-        if severity == ERROR and self.sink is not None:
-            # ERROR reports immediately when possible.
-            self.queue.drain(self.sink)
+        if severity == ERROR and self.sink is not None and self._drain_lock.acquire(blocking=False):
+            # ERROR reports immediately when possible — on a daemon
+            # thread, never on the caller's (often the event loop,
+            # via log capture): the sink is synchronous HTTP with a
+            # 10 s budget, and blocking the loop on it froze the
+            # heartbeat. Single-flight: a drain already running
+            # picks this event up on its next pass / the periodic
+            # drain, so a burst of ERRORs spawns one thread.
+            threading.Thread(
+                target=self._drain_in_background,
+                name="telemetry-error-drain",
+                daemon=True,
+            ).start()
         return event
+
+    def _drain_in_background(self) -> None:
+        try:
+            if self.sink is not None:
+                self.queue.drain(self.sink)
+        except Exception as exc:  # noqa: BLE001 — background drain must never crash the process
+            logger.warning("[TELEMETRY] background drain failed: {}", type(exc).__name__)
+        finally:
+            self._drain_lock.release()
 
     def error(self, event_type: str, **kwargs: Any) -> TelemetryEvent | None:
         return self.emit(ERROR, event_type, **kwargs)

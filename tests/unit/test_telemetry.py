@@ -55,6 +55,17 @@ class RecordingSink:
         return self.accept
 
 
+def _wait_for(predicate, timeout_s=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
 def _event(**overrides) -> TelemetryEvent:
     fields = {
         "timestamp": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -162,9 +173,11 @@ def test_error_events_attempt_immediate_delivery():
     sink = RecordingSink()
     emitter = TelemetryEmitter("dev-1", sink=sink)
     emitter.error("test.error", component="test", error_code="e1")
-    assert sink.attempts == 1
+    # Immediate delivery runs on a background thread (never blocks
+    # the caller); it still lands without a periodic drain.
+    assert _wait_for(lambda: sink.attempts == 1)
     assert len(sink.received) == 1
-    assert len(emitter.queue) == 0  # accepted immediately
+    assert _wait_for(lambda: len(emitter.queue) == 0)
 
 
 def test_error_without_a_sink_stays_queued():
@@ -398,3 +411,54 @@ def test_no_info_or_debug_is_queued_only_warn_error():
     emitter.warn("command.expired", component="server.commands")
     emitter.error("command.failed", component="server.commands")
     assert [e.severity for e in emitter.queue.snapshot()] == ["WARN", "ERROR"]
+
+
+def _wait_for(predicate, timeout_s=5.0):
+    import time
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return predicate()
+
+
+def test_drain_does_not_deadlock_when_sink_reenters_queue():
+    """2027-01-01 regression: drain held the queue lock across
+    sink.send(); anything re-entering put() during a send (log
+    capture forwarding a warning raised inside the send path)
+    deadlocked the whole Bridge. The lock must be free in send."""
+    queue = DiagnosticQueue()
+    queue.put(_event(correlation_id="corr-a"))
+
+    class ReentrantSink:
+        def send(self, event):
+            # Would block forever on the old lock-holding drain.
+            queue.put(_event(correlation_id="corr-b", event_type="test.other"))
+            return True
+
+    assert queue.drain(ReentrantSink()) == 1
+    assert len(queue) == 1  # the re-entrant event stayed queued
+
+
+def test_error_emit_never_blocks_caller_on_slow_sink():
+    """ERROR immediate delivery runs off the caller's thread: a
+    sink stuck in HTTP must not stall the event loop / heartbeat."""
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowSink:
+        def send(self, event):
+            entered.set()
+            release.wait(timeout=10)
+            return True
+
+    emitter = TelemetryEmitter("dev-1", sink=SlowSink())
+    emitter.error("test.error", component="test", error_code="e-slow")
+    # emit returned while the send is still blocked.
+    assert entered.wait(timeout=5)
+    release.set()
+    assert _wait_for(lambda: len(emitter.queue) == 0)
